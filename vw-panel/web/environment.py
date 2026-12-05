@@ -64,5 +64,6 @@ def save_environment(manager,scope,data):
     if not remove:update_vars(file,updates);return
     original=file.read_text();write_private(file.with_name(file.name+'.panel-backup'),original)
     lines=[line for line in original.splitlines() if line.split('=',1)[0] not in set(remove)|set(updates)]
-    for key,value in updates.items():lines.append(key+"='"+str(value).replace('\\','\\\\').replace("'","\\'")+"'")
+    from manager import format_env_value
+    for key,value in updates.items():lines.append(key+'='+format_env_value(value))
     write_private(file,'\n'.join(lines)+'\n')

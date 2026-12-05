@@ -129,7 +129,7 @@ def verify_https(host, token, expected):
         finally:
             connection.close()
         time.sleep(1)
-    raise ValueError('HTTPS 尚未连到本面板。请检查域名 A / AAAA 记录、反代的 80 / 443 端口及证书状态。')
+    raise ValueError('HTTPS 尚未从本机连到本面板。请检查域名 A / AAAA 记录、反代的 80 / 443 端口及证书状态；若云服务器不支持本机回环访问公网域名，可在浏览器直接测试新地址，或改用「手动配置域名」保存。')
 
 
 class PanelNPM(ExistingNPM):

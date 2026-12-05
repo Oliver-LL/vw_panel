@@ -138,7 +138,7 @@ PY
         exec 8>"$panel_state/install.lock"; flock -n 8 || { echo '安装器正在运行，请稍后操作。'; exit 1; }
         exec 9>"$panel_state/operation.lock"; flock -n 9 || { echo '网页任务正在运行，请结束后再卸载。'; exit 1; }
         if [[ -f "$panel_root/current/web/panel_domain.py" ]]; then
-            python3 "$panel_root/current/web/server.py" remove-port-rules --state-dir "$panel_state"
+            python3 "$panel_root/current/web/server.py" remove-port-rules --state-dir "$panel_state" || echo '清理防火墙规则失败，继续卸载面板。'
         fi
         systemctl disable --now vw-panel
         rm -f /etc/systemd/system/vw-panel.service

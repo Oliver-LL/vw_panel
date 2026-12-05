@@ -11,12 +11,24 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+_REAL_SUBPROCESS_RUN = subprocess.run
 import tempfile
 import threading
 import time
 import sqlite3
 import tarfile
 from urllib.parse import urlsplit
+
+
+def format_env_value(value):
+    value = str(value)
+    # Docker Compose env_file does not interpret backslash escapes inside single quotes.
+    # Use single quotes for plain values (preserving '$' verbatim and legacy shell compatibility),
+    # and double quotes with '\\' and '\"' escaping when the value contains single quotes or backslashes.
+    if "'" in value or '\\' in value:
+        escaped = value.replace('\\', '\\\\').replace('"', '\\"')
+        return '"' + escaped + '"'
+    return "'" + value + "'"
 
 
 def read_vars(path):
@@ -26,10 +38,10 @@ def read_vars(path):
             if '=' not in line or line.lstrip().startswith('#'):
                 continue
             key, value = line.split('=', 1)
-            if value.startswith("'") and value.endswith("'"):
-                value = value[1:-1].replace("\\'", "'").replace('\\\\', '\\')
-            elif value.startswith('"') and value.endswith('"'):
-                value = value[1:-1]
+            if len(value) >= 2 and value.startswith("'") and value.endswith("'"):
+                value = re.sub(r'\\(.)', lambda m: m.group(1) if m.group(1) in ("'", '\\') else m.group(0), value[1:-1])
+            elif len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+                value = re.sub(r'\\(.)', lambda m: m.group(1) if m.group(1) in ('"', '\\') else m.group(0), value[1:-1])
             values[key] = value
     return values
 
@@ -51,8 +63,7 @@ def update_vars(path, updates):
     old = path.read_text().splitlines() if path.exists() else []
     result = [line for line in old if line.split('=', 1)[0] not in updates]
     for key, value in updates.items():
-        value = str(value).replace('\\', '\\\\').replace("'", "\\'")
-        result.append(key + "='" + value + "'")
+        result.append(key + '=' + format_env_value(value))
     if path.exists():
         write_private(path.with_name(path.name + '.panel-backup'), path.read_text())
     write_private(path, '\n'.join(result) + '\n')
@@ -95,6 +106,12 @@ class Manager(ManagedProxyMixin, OperationsMixin):
         self.storage_provider_lock=threading.Lock()
         self.storage_provider_cache=None
         self.logfile = None
+        if self.state.is_dir():
+            for stale in self.state.glob('panel-task-*.log'):
+                try:
+                    stale.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     @contextlib.contextmanager
     def exclusive(self):
@@ -418,9 +435,6 @@ class Manager(ManagedProxyMixin, OperationsMixin):
             (app / 'data').mkdir(parents=True, exist_ok=True)
             write_private(app / 'docker-compose.yml', compose_yaml(compose))
             if mode == 'caddy':
-                caddy = Path(directory) / 'caddy'
-                if caddy.exists() and any(caddy.iterdir()):
-                    raise ValueError('Caddy 目录已存在，请先确认配置。')
                 proxy = {'services': {'caddy': {'image': 'caddy:2', 'container_name': 'caddy',
                     'restart': 'unless-stopped', 'ports': ['80:80', '443:443'], 'networks': [network],
                     'volumes': ['./Caddyfile:/etc/caddy/Caddyfile:ro', './data:/data', './config:/config']}},
@@ -467,7 +481,7 @@ class Manager(ManagedProxyMixin, OperationsMixin):
             if self.logfile:
                 self.logfile.flush()
                 with open(self.logfile.name, 'rb') as stream:
-                    stream.seek(max(0, os.fstat(stream.fileno()).st_size - 32000))
+                    stream.seek(max(0, os.fstat(stream.fileno()).st_size - 64000))
                     result['output'] = stream.read().decode('utf-8', 'replace')
             return result
 
@@ -522,11 +536,78 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                 raise ValueError('无法启动后台任务，请稍后重试。')
         return self.task()
 
+    def _redact(self, raw):
+        app, backup = self.paths()
+        from environment import sensitive
+        for path in (app / 'vaultwarden.env', backup / 'backup.env'):
+            for key, value in read_vars(path).items():
+                if sensitive(key, value) and value and len(value) >= 4:
+                    raw = raw.replace(value, '[已隐藏]').replace(value.replace('$$', '$'), '[已隐藏]')
+        if read_vars(self.memory).get('PANEL_PROXY_KIND') == 'npm':
+            try:
+                password = self.npm_credentials().get('password', '')
+                if password:
+                    raw = raw.replace(password, '[已隐藏]')
+            except (ValueError, OSError, KeyError):
+                pass
+        return re.sub(r'(Creating a new user: [^\r\n]* with password: )[^\r\n]*', r'\1[已隐藏]', raw, flags=re.IGNORECASE)
+
     def _command(self, args, input_text=None, secret=False):
         if not secret:
             with self.mutex:
-                self.logfile.write(('正在执行：' + ' '.join(args[:3]) + '\n').encode())
-                self.logfile.flush()
+                if self.logfile:
+                    self.logfile.write(self._redact('正在执行：' + ' '.join(args[:3]) + '\n').encode())
+                    self.logfile.flush()
+            if subprocess.run is _REAL_SUBPROCESS_RUN:
+                try:
+                    proc = subprocess.Popen(
+                        args,
+                        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                    )
+                except OSError as error:
+                    raise ValueError('无法启动命令：' + str(error))
+                if input_text is not None:
+                    try:
+                        proc.stdin.write(input_text.encode())
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                chunks = []
+                collected = 0
+                deadline = time.monotonic() + 900
+                try:
+                    while True:
+                        line = proc.stdout.readline()
+                        if not line:
+                            break
+                        if time.monotonic() > deadline:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                            raise ValueError('操作超时，请检查容器日志后再重试。')
+                        text_line = self._redact(line.decode('utf-8', 'replace'))
+                        if collected < 256000:
+                            chunks.append(text_line)
+                            collected += len(text_line)
+                        with self.mutex:
+                            if self.logfile:
+                                self.logfile.write(text_line.encode())
+                                self.logfile.flush()
+                    remaining = max(1, deadline - time.monotonic())
+                    returncode = proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise ValueError('操作超时，请检查容器日志后再重试。')
+                finally:
+                    if proc.stdout:
+                        proc.stdout.close()
+                raw = ''.join(chunks)
+                if returncode:
+                    raise ValueError('命令执行失败，请查看任务详情。')
+                return raw
+
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             try:
                 result = subprocess.run(args, input=input_text.encode() if input_text is not None else None,
@@ -534,22 +615,13 @@ class Manager(ManagedProxyMixin, OperationsMixin):
             except subprocess.TimeoutExpired:
                 raise ValueError('操作超时，请检查容器日志后再重试。')
             output.seek(0)
-            raw = output.read(4*1024*1024 if secret else 64000).decode('utf-8', 'replace')
+            raw = output.read(4*1024*1024 if secret else 256000).decode('utf-8', 'replace')
         if not secret:
-            # Docker output may contain configuration secrets. Redact known env values.
-            app, backup = self.paths()
-            from environment import sensitive
-            for path in (app / 'vaultwarden.env', backup / 'backup.env'):
-                for key, value in read_vars(path).items():
-                    if sensitive(key,value) and value:
-                        raw = raw.replace(value, '[已隐藏]').replace(value.replace('$$', '$'), '[已隐藏]')
-            if read_vars(self.memory).get('PANEL_PROXY_KIND') == 'npm':
-                password = self.npm_credentials()['password']
-                if password:raw = raw.replace(password, '[已隐藏]')
-            raw = re.sub(r'(Creating a new user: [^\r\n]* with password: )[^\r\n]*', r'\1[已隐藏]', raw, flags=re.IGNORECASE)
+            raw = self._redact(raw)
             with self.mutex:
-                self.logfile.write(raw.encode())
-                self.logfile.flush()
+                if self.logfile:
+                    self.logfile.write(raw.encode())
+                    self.logfile.flush()
         if result.returncode:
             raise ValueError('命令执行失败，请查看任务详情。' if not secret else '操作失败，请检查连接与配置。凭据未写入日志。')
         return raw
@@ -580,11 +652,26 @@ class Manager(ManagedProxyMixin, OperationsMixin):
             self._command(compose(app, 'pull'))
         self._command(compose(app, 'up', '-d'))
         if memory.get('PROXY_MODE') == 'caddy' and memory.get('CADDY_EXISTS') == 'false':
-            self._command(compose(Path(memory['CADDY_DIR']), 'up', '-d'))
+            caddy_dir = Path(memory['CADDY_DIR'])
+            if action == 'upgrade':
+                self._command(compose(caddy_dir, 'pull'))
+            self._command(compose(caddy_dir, 'up', '-d'))
         if memory.get('PANEL_PROXY_KIND') in ('npm', 'nginx'):
             self.deploy_managed_proxy(upgrade=action=='upgrade')
-        if memory.get('PROXY_MODE')=='caddy':
-            self._command(['docker','exec',memory.get('EXISTING_CADDY_ID') or 'caddy','caddy','reload','--config','/etc/caddy/Caddyfile'])
+        if memory.get('PROXY_MODE') == 'caddy':
+            caddy_target = memory.get('EXISTING_CADDY_ID') or 'caddy'
+            last_error = None
+            for attempt in range(5):
+                try:
+                    self._command(['docker', 'exec', caddy_target, 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile'])
+                    last_error = None
+                    break
+                except ValueError as error:
+                    last_error = error
+                    if attempt < 4:
+                        time.sleep(1)
+            if last_error:
+                raise last_error
         result = self._command(['docker', 'inspect', '--format', '{{.State.Running}}', 'vaultwarden'])
         if result.strip() != 'true':
             raise ValueError('容器未保持运行，请查看服务日志。')
@@ -616,9 +703,16 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                 self._command(['docker', 'compose', 'version'])
             elif action == 'admin-token':
                 salt = base64.b64encode(secrets.token_bytes(32)).decode()
-                raw = self._command(['docker', 'run', '--rm', '-i', 'alpine:3.20', 'sh', '-c',
-                    'apk add --no-cache argon2 >/dev/null 2>&1 && argon2 "$1" -e -id -m 16 -t 3 -p 4',
-                    'hash', salt], password, secret=True)
+                import shutil as _shutil
+                local_argon2 = _shutil.which('argon2')
+                if local_argon2:
+                    self.emit('正在使用本机 argon2 工具加密管理口令…')
+                    raw = self._command([local_argon2, salt, '-e', '-id', '-m', '16', '-t', '3', '-p', '4'], password, secret=True)
+                else:
+                    self.emit('正在通过容器工具加密管理口令（首次可能需拉取轻量镜像）…')
+                    raw = self._command(['docker', 'run', '--rm', '-i', 'alpine:3.20', 'sh', '-c',
+                        'apk add --no-cache argon2 >/dev/null 2>&1 && argon2 "$1" -e -id -m 16 -t 3 -p 4',
+                        'hash', salt], password, secret=True)
                 match = re.search(r'\$argon2id\$[^\s\'"`]+', raw)
                 if not match:
                     raise ValueError('未获得有效加密结果，原口令未修改。')

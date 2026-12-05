@@ -62,8 +62,22 @@ def valid_origin(value):
     if (p.scheme not in ('http', 'https') or not p.hostname or p.username or p.password
             or p.path not in ('', '/') or p.query or p.fragment or any(c.isspace() for c in value)):
         raise ValueError('请输入不带路径的完整地址，例如 https://vw-panel.example.com')
-    p.port  # Validate port syntax.
-    return value.rstrip('/')
+    port = p.port  # Validate port syntax.
+    host = p.hostname.lower()
+    if ':' in host and not host.startswith('['):
+        host = '[' + host + ']'
+    default_port = 443 if p.scheme == 'https' else 80
+    netloc = host if (port is None or port == default_port) else f'{host}:{port}'
+    return f'{p.scheme}://{netloc}'
+
+
+def normalize_host(host, scheme='https'):
+    if not isinstance(host, str) or not host:
+        return ''
+    try:
+        return urlsplit(valid_origin(scheme + '://' + host)).netloc
+    except ValueError:
+        return ''
 
 
 class Terminal:
@@ -190,12 +204,20 @@ class Application:
             origin = valid_origin(value)
             p = urlsplit(origin)
             port = p.port or (443 if p.scheme == 'https' else 80)
+            configured = set()
+            for item in self.config.get('origins', []):
+                try:
+                    configured.add(valid_origin(item))
+                except ValueError:
+                    pass
+            if origin in configured or origin == 'http://localhost:%s' % self.config['port']:
+                return True
             # Direct IP access works before a domain has been configured.
             try:
                 ipaddress.ip_address(p.hostname)
                 return p.scheme == 'http' and port == self.config['port']
             except ValueError:
-                return origin in self.config.get('origins', []) or origin == 'http://localhost:%s' % self.config['port']
+                return False
         except (ValueError, TypeError):
             return False
 
@@ -254,6 +276,35 @@ class Application:
             self.save_config(config)
         return origin
 
+    def remove_domain(self, origin, current_origin=''):
+        target = valid_origin(origin)
+        current = valid_origin(current_origin) if current_origin else ''
+        with self.lock:
+            origins = list(self.config.get('origins', []))
+            canonical_map = []
+            for item in origins:
+                try:
+                    canonical_map.append((item, valid_origin(item)))
+                except ValueError:
+                    canonical_map.append((item, item))
+            if not any(norm == target for _, norm in canonical_map):
+                raise ValueError('该域名不在已保存列表中。')
+            if current and target == current:
+                raise ValueError('不能移除当前正在访问的域名，请切换地址后再移除。')
+            route = self.config.get('panel_route', {})
+            if route.get('origin') and valid_origin(route['origin']) == target:
+                raise ValueError('该域名正被面板反代使用，不能直接移除。')
+            remaining = [raw for raw, norm in canonical_map if norm != target]
+            config = dict(self.config, origins=remaining)
+            if config.get('preferred_origin'):
+                try:
+                    if valid_origin(config['preferred_origin']) == target:
+                        config.pop('preferred_origin', None)
+                except ValueError:
+                    pass
+            self.save_config(config)
+        return remaining
+
 
 def status():
     try:
@@ -271,7 +322,39 @@ def status():
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'VWPanel/0.6'
+    server_version = 'VWPanel'
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.settimeout(30)
+        except OSError:
+            pass
+
+    def client_ip(self):
+        peer = self.client_address[0]
+        trusted = {'127.0.0.1', '::1'}
+        gateway = self.app.config.get('panel_route', {}).get('gateway')
+        if gateway:
+            trusted.add(gateway)
+        if peer in trusted:
+            forwarded = self.headers.get('X-Forwarded-For', '')
+            if forwarded:
+                parts = [item.strip() for item in forwarded.split(',') if item.strip()]
+                for candidate in reversed(parts):
+                    try:
+                        ip = str(ipaddress.ip_address(candidate))
+                        if ip not in trusted:
+                            return ip
+                    except ValueError:
+                        break
+            real_ip = self.headers.get('X-Real-IP', '').strip()
+            if real_ip:
+                try:
+                    return str(ipaddress.ip_address(real_ip))
+                except ValueError:
+                    pass
+        return peer
 
     @property
     def app(self):
@@ -299,9 +382,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def cookie(self, value, age=TTL):
         origin = self.headers.get('Origin', '')
+        host_norm = normalize_host(self.headers.get('Host', ''), 'https')
         # The browser origin is checked before use; forwarded headers are not trusted.
-        secure = origin.startswith('https://') or any(
-            urlsplit(item).scheme == 'https' and urlsplit(item).netloc == self.headers.get('Host')
+        secure = origin.lower().startswith('https://') or any(
+            urlsplit(item).scheme == 'https' and normalize_host(urlsplit(item).netloc, 'https') == host_norm
             for item in self.app.config.get('origins', []))
         return 'vw_session=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%s%s' % (value, age, '; Secure' if secure else '')
 
@@ -393,6 +477,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(500, {'error': '读取部署配置失败，请检查目录权限。'})
         if path == '/api/task':
             return self.reply(200, self.app.manager.task())
+        if path == '/api/logs':
+            query = parse_qs(urlsplit(self.path).query)
+            service = query.get('service', ['logs'])[0]
+            proxy_id = query.get('proxy_id', [''])[0]
+            try:
+                return self.reply(200, self.app.manager.read_logs(service, proxy_id))
+            except ValueError as error:
+                return self.reply(409, {'error': str(error)})
+            except (OSError, subprocess.SubprocessError):
+                return self.reply(500, {'error': '读取日志失败，请检查服务状态。'})
         if path == '/api/terminal' and SCRIPT.is_file():
             query = parse_qs(urlsplit(self.path).query)
             try:
@@ -403,7 +497,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         origin = self.headers.get('Origin', '')
-        if not self.app.allowed_origin(origin) or urlsplit(origin).netloc != self.headers.get('Host'):
+        try:
+            canonical_origin = valid_origin(origin)
+            origin_scheme = urlsplit(canonical_origin).scheme
+            origin_netloc = urlsplit(canonical_origin).netloc
+        except (ValueError, TypeError):
+            return self.reply(403, {'error': '请求来源不匹配。请使用面板 IP 地址或已配置的域名。'})
+        if not self.app.allowed_origin(canonical_origin) or origin_netloc != normalize_host(self.headers.get('Host', ''), origin_scheme):
             return self.reply(403, {'error': '请求来源不匹配。请使用面板 IP 地址或已配置的域名。'})
         if urlsplit(self.path).path=='/api/backup/upload':
             auth=self.app.auth(self.headers.get('Cookie'))
@@ -457,7 +557,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(password, str) or len(password) > 1024:
                 return self.reply(400, {'error': '密码格式错误。'})
             try:
-                auth = self.app.login(password, self.client_address[0])
+                auth = self.app.login(password, self.client_ip())
             except ValueError as error:
                 return self.reply(429, {'error': str(error)})
             if not auth:
@@ -499,8 +599,10 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(200, panel_domain.repair_status(self.app))
                     if path.endswith('/protect'):
                         with self.app.manager.exclusive():
-                            panel_domain.protect(self.app, origin)
+                            panel_domain.protect(self.app, canonical_origin)
                         return self.reply(200, {'ok': True})
+                    if self.app.terminal.state()['running']:
+                        raise ValueError('请先结束高级控制台，再配置域名或反代。')
                     payload = {key: data.get(key, '') for key in ('domain', 'proxy', 'email', 'password')}
                     if not all(isinstance(value, str) and len(value) <= 1024 and not any(ord(c) < 32 for c in value)
                                for value in payload.values()):
@@ -514,6 +616,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('请输入域名访问地址。')
                 with self.app.operation_lock, self.app.manager.exclusive():
                     return self.reply(200, {'origin': self.app.domain(data['origin'], manual=data.get('manual') is True)})
+            if path == '/api/domain/remove':
+                if not isinstance(data.get('origin'), str):
+                    raise ValueError('请指定要移除的域名。')
+                with self.app.operation_lock, self.app.manager.exclusive():
+                    return self.reply(200, {'origins': self.app.remove_domain(data['origin'], current_origin=canonical_origin)})
             if path.startswith('/api/config/') or path == '/api/task/start':
                 with self.app.operation_lock:
                     if self.app.updates.busy():raise ValueError('面板正在升级，请等待完成。')

@@ -21,7 +21,7 @@ EXTRA_TASKS = {'info': '访问信息与系统状态', 'doctor': '环境体检', 
     'remote-continue': '继续远程存储配置','backup-target-save':'保存备份目标','backup-target-toggle':'切换备份目标','remote-oauth-start':'生成云盘授权链接','remote-oauth-complete':'完成云盘授权', 'remote-check': '验证远程目标', 'remote-delete': '删除远程配置',
     'remote-about': '远程容量与身份', 'remote-list': '浏览远程备份', 'remote-download': '下载远程备份', 'remote-file-delete': '删除远程备份',
     'remote-r2-save': '保存 Cloudflare R2 存储', 'remote-preset-save': '保存远程存储预设',
-    'upgrade-backup': '升级备份服务', 'existing-npm': '配置现有 NPM 站点'}
+    'upgrade-backup': '升级备份服务', 'existing-npm': '配置现有 NPM 站点', 'backup-file-delete': '删除本机备份'}
 BOOL_KEYS = ('ENABLE_WEBSOCKET', 'WEB_VAULT_ENABLED', 'EMERGENCY_ACCESS_ALLOWED', 'ENABLE_DB_WAL')
 NUM_KEYS = ('ADMIN_RATELIMIT_MAX_BURST', 'ADMIN_RATELIMIT_SECONDS', 'ADMIN_SESSION_LIFETIME','LOGIN_RATELIMIT_MAX_BURST','LOGIN_RATELIMIT_SECONDS')
 
@@ -52,25 +52,30 @@ class OperationsMixin:
         remotes = parser_for(backup / 'vw-backup-config/rclone/rclone.conf')
         from backup_targets import read as read_targets
         targets=read_targets(self)
-        smtp = {}
+        smtp = {}; smtp_flags = set()
         try:
             tokens = shlex.split(bk.get('MAIL_SMTP_VARIABLES', ''))
-            for i, token in enumerate(tokens[:-1]):
-                if token == '-S' and '=' in tokens[i+1]:
-                    k, v = tokens[i+1].split('=', 1)
-                    smtp[k] = v
+            for i, token in enumerate(tokens):
+                if token == '-S' and i + 1 < len(tokens):
+                    nxt = tokens[i+1]
+                    if '=' in nxt:
+                        k, v = nxt.split('=', 1)
+                        smtp[k] = v
+                    else:
+                        smtp_flags.add(nxt)
         except ValueError:
             pass
         uri = urlsplit(smtp.get('smtp', ''))
         from environment import public_environment, sensitive
         advanced={k:env.get(k,'') for k in BOOL_KEYS+NUM_KEYS+('TZ',)}
         advanced['ENABLE_WEBSOCKET']=env.get('ENABLE_WEBSOCKET',env.get('WEBSOCKET_ENABLED',''))
+        smtp_security = 'ssl' if uri.scheme == 'smtps' else ('starttls' if ('smtp-use-starttls' in smtp_flags or not uri.hostname) else 'none')
         return {'environment':public_environment(self,env,bk),'advanced':advanced,
             'push': {'enabled': env.get('PUSH_ENABLED') == 'true', 'id': env.get('PUSH_INSTALLATION_ID', ''),
                      'key_set': bool(env.get('PUSH_INSTALLATION_KEY'))},
             'notifications': {k: bk.get(k, '') for k in ('MAIL_SMTP_ENABLE', 'MAIL_TO', 'MAIL_WHEN_SUCCESS', 'MAIL_WHEN_FAILURE', 'MAIL_FORCE_THREAD')},
             'notification_smtp': {'host': uri.hostname or '', 'port': uri.port or 587,
-                'security': 'ssl' if uri.scheme == 'smtps' else 'starttls', 'user': smtp.get('smtp-auth-user', ''),
+                'security': smtp_security, 'user': smtp.get('smtp-auth-user', ''),
                 'from': smtp.get('from', ''), 'password_set': bool(smtp.get('smtp-auth-password'))},
             'remotes': [{'name': name, 'type': remotes[name].get('type', ''),
                 'target': preset_targets.get(name, ''),
@@ -201,11 +206,11 @@ class OperationsMixin:
             if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email):raise ValueError('请输入有效的 NPM 管理邮箱。')
             return {'target':target,'email':email,'password':secret_text(data.get('password',''),'NPM 管理密码')}
 
-        if action in ('restore','remove-services','remote-delete','remote-file-delete'):
-            expected = {'restore':'RESTORE','remove-services':'DELETE','remote-delete':'DELETE','remote-file-delete':'DELETE'}[action]
+        if action in ('restore','remove-services','remote-delete','remote-file-delete','backup-file-delete'):
+            expected = {'restore':'RESTORE','remove-services':'DELETE','remote-delete':'DELETE','remote-file-delete':'DELETE','backup-file-delete':'DELETE'}[action]
             if data.get('confirmation') != expected:
                 raise ValueError('请填写 '+expected+' 以确认操作。')
-        if action in ('restore','remote-download','remote-file-delete'):
+        if action in ('restore','remote-download','remote-file-delete','backup-file-delete'):
             payload['file']=safe_relative(data.get('file'))
             if not payload['file'].lower().endswith(('.zip','.7z')):
                 raise ValueError('请选择 zip 或 7z 备份。')
@@ -385,6 +390,64 @@ class OperationsMixin:
                 raise ValueError(label+' '+summary)
             return output.read().decode('utf-8','replace')
 
+    def read_logs(self, service, proxy_id=''):
+        """Read-only log query that never acquires the exclusive operation lock or overwrites background tasks."""
+        from manager import read_vars
+        app, _ = self.paths()
+        if service not in ('logs', 'backup-logs', 'proxy-logs'):
+            raise ValueError('未知日志来源。')
+        def capture(cmd):
+            try:
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            except FileNotFoundError:
+                raise ValueError('未安装所需命令，无法读取日志。')
+            except subprocess.TimeoutExpired:
+                raise ValueError('读取日志超时，请稍后重试。')
+            combined = (result.stdout or '') + (result.stderr or '')
+            if result.returncode:
+                raise ValueError(self._redact(combined.strip()) or '读取日志失败，请确认服务已部署。')
+            return self._redact(combined)
+        if service in ('logs', 'backup-logs'):
+            target = 'vaultwarden' if service == 'logs' else 'vaultwarden-backup'
+            return {'service': service, 'source': target, 'output': capture(['docker', 'logs', '--tail', '150', target])}
+        from proxy_environment import detect_environment, log_sources, HOST_SERVICES
+        if proxy_id and (not isinstance(proxy_id, str) or not re.fullmatch(r'(?:[a-f0-9]{12,64}|host:(?:nginx|caddy|traefik|haproxy|apache2|httpd))', proxy_id)):
+            raise ValueError('请选择有效的反代日志来源。')
+        memory = read_vars(self.memory)
+        sources = log_sources(detect_environment(), memory, (app / 'docker-compose.yml').exists())
+        if proxy_id:
+            sources = [p for p in sources if p['id'] == proxy_id]
+        if not sources:
+            raise ValueError('未检测到可读取的反代日志。请先部署反代，或重新检测服务器环境。')
+        if len(sources) > 1:
+            raise ValueError('检测到多个反代，请在诊断页面选择要查看的服务。')
+        source = sources[0]
+        chunks = ['当前日志来源：' + source['name'] + '（' + source['kind'] + '）']
+        if source.get('source') == 'host':
+            name = source['name']
+            if name not in HOST_SERVICES:
+                raise ValueError('不支持的宿主机日志来源。')
+            files = {'nginx': ['/var/log/nginx/error.log', '/var/log/nginx/access.log'],
+                     'apache2': ['/var/log/apache2/error.log'], 'httpd': ['/var/log/httpd/error_log']}.get(name, [])
+            readable = [path for path in files if Path(path).is_file()]
+            if readable:
+                for path in readable:
+                    chunks.append('=== ' + path + ' ===\n' + capture(['tail', '-n', '150', path]))
+            else:
+                chunks.append(capture(['journalctl', '-u', name, '--no-pager', '-n', '150']))
+        else:
+            container = source['id']
+            if not re.fullmatch(r'[a-f0-9]{12,64}', container):
+                raise ValueError('反代容器信息无效，请重新检测。')
+            chunks.append(capture(['docker', 'logs', '--tail', '150', container]))
+            if (memory.get('PANEL_PROXY_KIND') == 'nginx' and source['name'] == 'nginx'
+                    and memory.get('DOCKER_NET') in source.get('networks', [])):
+                try:
+                    chunks.append('=== certbot ===\n' + capture(['docker', 'logs', '--tail', '100', 'certbot']))
+                except ValueError:
+                    chunks.append('续期服务尚未就绪，请先完成首次证书申请。')
+        return {'service': service, 'source': source['name'], 'output': '\n'.join(chunks)}
+
     def run_extended(self,action,data):
         from manager import read_vars,write_private,update_vars
         app,backup=self.paths()
@@ -453,8 +516,27 @@ class OperationsMixin:
                     except ValueError:self.emit('续期服务尚未就绪，请先完成首次证书申请。')
             return
         if action=='upgrade-backup':
+            if not (backup/'docker-compose.yml').exists():raise ValueError('请先保存备份配置。')
+            from backup_result import prepare_storage
+            from backup_targets import read as read_targets, running as container_running
+            prepare_storage(self)
+            was_running = container_running('vaultwarden-backup')
+            has_enabled = any(row['enabled'] for row in read_targets(self))
             self._command(self.compose(backup,'pull'))
-            self._command(self.compose(backup,'up','-d'));return
+            if was_running and has_enabled:
+                self._command(self.compose(backup,'up','-d'))
+                self.emit('备份服务镜像已升级并重新启动。')
+            elif not has_enabled:
+                self.emit('最新备份镜像已拉取；因所有备份目标均已停用，未自动启动容器。')
+            else:
+                self.emit('最新备份镜像已拉取；备份服务原本处于暂停状态，未自动启动。')
+            return
+        if action=='backup-file-delete':
+            target = self.archive_path(data['file'])
+            target.unlink()
+            self.job['result'] = {'local_deleted': {'file': data['file']}}
+            self.emit('已删除本机备份文件：' + data['file'])
+            return
         if action=='mail-test':
             env=read_vars(backup/'backup.env')
             if env.get('MAIL_SMTP_ENABLE')!='true':raise ValueError('请先启用并保存备份邮件通知。')
@@ -839,11 +921,15 @@ class OperationsMixin:
             if restored_size+512*1024**2>shutil.disk_usage(app).free:raise ValueError('没有足够空间复制恢复数据。')
             running=subprocess.run(['docker','inspect','--format','{{.State.Running}}','vaultwarden-backup'],capture_output=True,text=True,timeout=10)
             backup_was_running=running.returncode==0 and running.stdout.strip()=='true'
+            vault_probe=subprocess.run(['docker','inspect','--format','{{.State.Running}}','vaultwarden'],capture_output=True,text=True,timeout=10)
+            vault_exists=vault_probe.returncode==0
+            vault_was_running=vault_exists and vault_probe.stdout.strip()=='true'
             stopped=False; backup_stopped=False; replacing=False
             try:
                 if backup_was_running:
                     self._command(['docker','stop','vaultwarden-backup']);backup_stopped=True
-                self._command(['docker','stop','vaultwarden']);stopped=True
+                if vault_was_running:
+                    self._command(['docker','stop','vaultwarden']);stopped=True
                 if live.exists():live.rename(old);moved=True
                 replacing=True
                 shutil.copytree(source,live)
@@ -852,13 +938,18 @@ class OperationsMixin:
                 if result.strip()!='true':raise ValueError('恢复后容器未保持运行。')
             except Exception:
                 if replacing:
-                    self._command(['docker','stop','vaultwarden'])
+                    try:self._command(['docker','stop','vaultwarden'])
+                    except Exception:pass
                     if live.exists():live.rename(app/('data.failed-restore-'+secrets.token_hex(5)))
                     if moved:old.rename(live)
-                if stopped:self._command(self.compose(app,'up','-d'))
+                if stopped:
+                    try:self._command(self.compose(app,'up','-d'))
+                    except Exception:pass
                 raise
             finally:
-                if backup_stopped:self._command(['docker','start','vaultwarden-backup'])
+                if backup_stopped:
+                    try:self._command(['docker','start','vaultwarden-backup'])
+                    except Exception:pass
             self.emit('恢复完成。恢复前数据保留在：'+str(old) if moved else '恢复完成。')
         finally:
             shutil.rmtree(staging,ignore_errors=True)

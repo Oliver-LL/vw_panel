@@ -307,7 +307,7 @@ class ManagedProxyMixin:
         if label == '面板':
             state['forward_host'], state['forward_port'] = forward_host, forward_port
         write_private(state_path,json.dumps(state))
-        if host.get('meta', {}).get('nginx_online') is False:raise ValueError('NPM 站点未能加载，请查看代理日志后重试。')
+        if host.get('meta', {}).get('nginx_online') is False:raise ValueError('NPM 站点已创建但未能加载，请查看代理日志后重试。')
         self.emit('NPM 站点与 HTTPS 已配置，后续证书由 NPM 自动续期。')
 
     def deploy_managed_proxy(self, upgrade=False):

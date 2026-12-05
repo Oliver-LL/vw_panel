@@ -81,12 +81,11 @@ def detect_environment():
             return result
         result['available'] = True
         deadline = time.monotonic() + 12
-        for line in rows.stdout.splitlines():
-            row = json.loads(line)
+        parsed_rows = [json.loads(line) for line in rows.stdout.splitlines() if line.strip()]
+        for row in parsed_rows:
             result['busy_ports'] = sorted(set(result['busy_ports']) | {int(port) for port in re.findall(r':(80|443)->', row.get('Ports', ''))})
         networks = {}
-        candidates = [row for line in rows.stdout.splitlines() if line.strip()
-                      for row in [json.loads(line)] if proxy_kind(row)]
+        candidates = [row for row in parsed_rows if proxy_kind(row)]
         if len(candidates) > 32:
             result['complete'] = False
         for row in candidates[:32]:

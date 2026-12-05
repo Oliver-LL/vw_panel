@@ -29,7 +29,7 @@
 # 例如 Github Gist 的 Raw 链接，或者你自己的域名链接
 # ==========================================
 
-SCRIPT_URL="https://gist.githubusercontent.com/Oliver-LL/72ef2f0aa06ce5d4f186bbc67adebada/raw/gistfile1.txt"
+SCRIPT_URL="https://raw.githubusercontent.com/Oliver-LL/vw_panel/main/vw-panel/vw_original.sh"
 
 # 设置颜色输出
 if [[ -t 1 ]] && { [ "${TERM:-}" != "dumb" ] && [ "$(tput colors 2>/dev/null)" -ge 8 ] 2>/dev/null; }; then

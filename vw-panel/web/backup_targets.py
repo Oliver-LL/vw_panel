@@ -77,7 +77,8 @@ def save(manager,targets,paused=None):
     for index,row in enumerate(active):
         suffix='' if not index else '_'+str(index);values['RCLONE_REMOTE_NAME'+suffix]=row['name'];values['RCLONE_REMOTE_DIR'+suffix]=row['directory']
     if not active:values={'RCLONE_REMOTE_NAME':SENTINEL,'RCLONE_REMOTE_DIR':'/','VW_PANEL_TARGETS_DISABLED':'true'}
-    for key,value in values.items():lines.append(key+"='"+value.replace('\\','\\\\').replace("'","\\'")+"'")
+    from manager import format_env_value
+    for key,value in values.items():lines.append(key+'='+format_env_value(value))
     try:
         rendered='\n'.join(lines)+'\n'
         if rendered!=original:
