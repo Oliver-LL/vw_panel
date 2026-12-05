@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -193,6 +194,83 @@ class BackendRegressionFixesTests(unittest.TestCase):
         remaining = app.remove_domain('https://old.example.com', current_origin='https://active.example.com')
         self.assertEqual(remaining, ['https://active.example.com', 'https://route.example.com'])
         self.assertNotIn('preferred_origin', app.config)
+
+    def test_unified_edition_web_and_bash_bidirectional_compatibility(self):
+        import re as _re
+        import subprocess as _sub
+        web_sh = (ROOT / 'vw_web.sh').read_text()
+
+        # 1. Manager writes Caddyfile with VW_MANAGED markers recognized by vw_web.sh
+        with patch('manager.ensure_caddy_available'):
+            self.manager.save('core', {**self.data, 'mode': 'caddy'})
+        caddy_file = self.deploy / 'caddy/Caddyfile'
+        caddy_text = caddy_file.read_text()
+        self.assertIn('# BEGIN VW_MANAGED vault.example.com', caddy_text)
+        self.assertIn('# END VW_MANAGED vault.example.com', caddy_text)
+
+        # 2. Manager --set-env and read_vars round-trip ADMIN_TOKEN and secrets cleanly
+        env_file = self.deploy / 'vaultwarden/vaultwarden.env'
+        argon2_hash = '$argon2id$v=19$m=65536,t=3,p=4$saltsalt$hashhash'
+        _sub.run(
+            [sys.executable, str(ROOT / 'web/manager.py'), '--set-env', str(env_file), 'ADMIN_TOKEN'],
+            env={**os.environ, 'VW_ENV_VAL': argon2_hash},
+            check=True,
+        )
+        self.assertEqual(read_vars(env_file)['ADMIN_TOKEN'], argon2_hash)
+
+        # 3. vw_web.sh recognizes both single-$ (web) and double-$$ (legacy) Argon2 tokens
+        fn_block = '\n'.join(
+            _re.search(pattern, web_sh, _re.S | _re.M).group()
+            for pattern in (
+                r'^is_argon2_token\(\) \{.*?^\}',
+                r'^vw_caddy_block_begin\(\) \{.*?^\}',
+                r'^caddy_manages_domain\(\) \{.*?^\}',
+            )
+        )
+        check_script = self.root / 'check_compat.sh'
+        check_script.write_text(
+            fn_block
+            + f"\nis_argon2_token '{argon2_hash}' || exit 11\n"
+            + "is_argon2_token '$$argon2id$$v=19$$abc' || exit 12\n"
+            + 'is_argon2_token "plaintext123" && exit 13\n'
+            + f'CADDY_DIR="{self.deploy / "caddy"}"\n'
+            + 'caddy_manages_domain "vault.example.com" || exit 14\n'
+        )
+        res = _sub.run(['bash', str(check_script)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # 4. Sentinel disabled targets in backup.env are filtered out by vw_web.sh
+        backup_env = self.deploy / 'vaultwarden-backup/backup.env'
+        backup_env.parent.mkdir(parents=True, exist_ok=True)
+        update_vars(backup_env, {
+            'RCLONE_REMOTE_NAME': '__vwp_disabled_targets__',
+            'RCLONE_REMOTE_DIR': '/',
+            'VW_PANEL_TARGETS_DISABLED': 'true',
+        })
+        get_fn = _re.search(r'^get_env_var\(\) \{.*?^\}', web_sh, _re.S | _re.M).group()
+        list_fn = _re.search(r'^list_backup_remote_targets\(\) \{.*?^\}', web_sh, _re.S | _re.M).group()
+        sentinel_dir = self.root / 'sentinel_check'
+        sentinel_dir.mkdir()
+        (sentinel_dir / 'web').symlink_to(ROOT / 'web', target_is_directory=True)
+        sentinel_sh = sentinel_dir / 'check_sentinel.sh'
+        sentinel_sh.write_text(
+            get_fn + '\n' + list_fn + f'\n_BACKUP_ENV_FILE="{backup_env}"\nlist_backup_remote_targets\n'
+        )
+        res = _sub.run(['bash', str(sentinel_sh)], capture_output=True, text=True, check=True)
+        self.assertEqual(res.stdout.strip(), '')
+
+    def test_three_editions_are_cleanly_separated(self):
+        import subprocess as _sub
+        cli = (ROOT / 'panel-cli.sh').read_text()
+        header = (ROOT / 'installer-header.sh').read_text()
+        self.assertIn('vw_web.sh', cli)
+        self.assertNotIn('exec bash "$panel_root/current/vw_original.sh"', cli)
+        self.assertIn('installed_edition', header)
+        self.assertNotIn('--original', header)
+        for installer_name in ('install-vw-web.sh', 'install-vw-web-only.sh'):
+            installer = ROOT / installer_name
+            res = _sub.run(['bash', str(installer), '--original'], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
 
 
 if __name__ == '__main__':

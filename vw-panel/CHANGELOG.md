@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.7.48
+
+- 彻底理顺三套独立版本边界：独立脚本版（`vw_original.sh`）、纯网页版（`install-vw-web-only.sh` / `release-web.json`）与网页+脚本一体版（`install-vw-web.sh` / `release.json`）互不影响；一体版移除不兼容网页格式的 `vw_original.sh` / `vwp original` 入口，只保留与网页实时同步的一体化 Bash 菜单（`sudo vwp bash`）。
+- 安装器新增跨版本切换显式确认保护：自动更新严格拒绝跨版本升级，手动运行另一版本安装包时需确认后才切换。
+- 修复一体版网页与 Bash 菜单间的双向兼容问题：统一 `.env` 读写转义（`manager.py --set-env`）、修复 `ADMIN_TOKEN` 单 `$` Argon2 哈希被脚本误判为明文甚至二次加密的严重 Bug、统一 Caddy `# BEGIN VW_MANAGED` 站点标记、过滤停用全部备份目标后的哨兵占位符、支持脚本识别面板托管 NPM/Nginx 反代并在卸载时同步清理。
+- 优化 `sudo vwp` 终端菜单文案与按键提示，补齐三版本独立性与双向兼容回归测试。
+
 ## 0.7.47
 
 - 全面重构网页面板 UI 与响应式布局：优化色彩层次、卡片排版、移动端抽屉导航及始终可达的退出入口。

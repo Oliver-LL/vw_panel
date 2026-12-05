@@ -1385,12 +1385,12 @@
           <details id="advanced" class="card advanced">
             <summary>
               <span>
-                <strong>高级控制台（原脚本交互）</strong>
-                <small>可选的 Bash 脚本兼容入口；日常功能建议优先使用左侧原生页面</small>
+                <strong>一体化 Bash 控制台</strong>
+                <small>与网页共享同一套配置与任务锁的终端菜单；日常管理推荐直接使用左侧原生页面</small>
               </span>
               <span class="advanced-toggle">展开 ↓</span>
             </summary>
-            <p class="muted">高级控制台启动原脚本交互，运行期间不能同时执行表单配置或后台任务。</p>
+            <p class="muted">一体化控制台运行与网页完全同步的 Bash 菜单，运行期间不能同时执行表单保存或后台任务。</p>
             <div class="toolbar">
               <button id="start" type="button" class="secondary">打开脚本菜单</button>
               <button id="stop" type="button" class="ghost danger-text">结束高级控制台</button>
@@ -1427,8 +1427,14 @@
             <div class="cli-guide">
               <div class="cli-row">
                 <code>sudo vwp</code>
-                <span>打开终端管理菜单（查看状态、改端口、重设密码、修复反代<!-- FULL_ONLY_START -->或进入原始脚本<!-- FULL_ONLY_END -->）</span>
+                <span>打开终端管理菜单（查看状态、改端口、重设密码、修复反代<!-- FULL_ONLY_START -->或进入一体化 Bash 菜单<!-- FULL_ONLY_END -->）</span>
               </div>
+              <!-- FULL_ONLY_START -->
+              <div class="cli-row">
+                <code>sudo vwp bash</code>
+                <span>直接进入与网页配置完全兼容同步的一体化 Bash 菜单</span>
+              </div>
+              <!-- FULL_ONLY_END -->
               <div class="cli-row">
                 <code>sudo vwp password</code>
                 <span>重新设置管理面板登录密码</span>
@@ -1446,7 +1452,7 @@
 
           <!-- FULL_ONLY_START -->
           <details class="coverage card">
-            <summary>原脚本功能对照 · 全部 18 个入口</summary>
+            <summary>一体化 Bash 菜单对照 · 全部 18 个入口</summary>
             <div id="feature-map" class="feature-grid spaced"></div>
           </details>
           <!-- FULL_ONLY_END -->
@@ -1454,7 +1460,7 @@
 
         <footer>
           <span>Vaultwarden 管理中心</span>
-          <span>为你的私人密码库而造 · v0.7.47</span>
+          <span>为你的私人密码库而造 · v0.7.48</span>
         </footer>
       </main>
     </div>

@@ -440,7 +440,7 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                     'volumes': ['./Caddyfile:/etc/caddy/Caddyfile:ro', './data:/data', './config:/config']}},
                     'networks': {network: {'external': True}}}
                 write_private(caddy / 'docker-compose.yml', compose_yaml(proxy))
-                write_private(caddy / 'Caddyfile', p.netloc + ' {\n reverse_proxy vaultwarden:80\n}\n')
+                write_private(caddy / 'Caddyfile', '# BEGIN VW_MANAGED %s\n%s {\n reverse_proxy vaultwarden:80\n}\n# END VW_MANAGED %s\n' % (p.netloc, p.netloc, p.netloc))
                 memory.update(CADDY_DIR=str(caddy), CADDY_EXISTS='false')
             if proxy_plan:
                 self.write_proxy_plan(proxy_plan)
@@ -811,7 +811,10 @@ class Manager(ManagedProxyMixin, OperationsMixin):
 
 if __name__ == '__main__':
     import sys
-    if len(sys.argv)==3 and sys.argv[1]=='--export-env':
-        for key,value in read_vars(Path(sys.argv[2])).items():print(key+'='+value)
+    if len(sys.argv) == 3 and sys.argv[1] == '--export-env':
+        for key, value in read_vars(Path(sys.argv[2])).items():
+            print(key + '=' + value)
+    elif len(sys.argv) == 4 and sys.argv[1] == '--set-env':
+        update_vars(Path(sys.argv[2]), {sys.argv[3]: os.environ.get('VW_ENV_VAL', '')})
     elif len(sys.argv) == 3:
         print(read_vars(Path(sys.argv[1])).get(sys.argv[2], ''))

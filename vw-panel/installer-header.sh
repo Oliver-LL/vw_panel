@@ -23,14 +23,9 @@ if [[ "${1:-}" == --help ]]; then
     echo "用法：sudo bash $installer_name"
     echo "      bash $installer_name --extract 目标目录"
     echo '选项：--install 安装/升级；--menu 管理菜单；--uninstall 卸载面板'
-    if [[ "$edition" == full ]]; then echo '      --original 原始脚本'; fi
     exit 0
 fi
-[[ $# -eq 0 || ( $# -eq 1 && ( "$1" == --upgrade || "$1" == --install || "$1" == --original || "$1" == --menu || "$1" == --uninstall ) ) ]] || { echo '未知参数，请使用 --help。'; exit 1; }
-if [[ "${1:-}" == --original && "$edition" != full ]]; then
-    echo '此入口仅适用于完整版。'
-    exit 1
-fi
+[[ $# -eq 0 || ( $# -eq 1 && ( "$1" == --upgrade || "$1" == --install || "$1" == --menu || "$1" == --uninstall ) ) ]] || { echo '未知参数，请使用 --help。'; exit 1; }
 [[ "$(uname -s)" == Linux ]] || { echo '请把安装文件上传到 Linux 服务器执行。'; exit 1; }
 [[ "$EUID" -eq 0 ]] || { echo "请执行 sudo bash $installer_name"; exit 1; }
 (( BASH_VERSINFO[0] >= 4 )) || { echo '需要 Bash 4 或更高版本。'; exit 1; }
@@ -43,43 +38,30 @@ else
     exec 3<>/dev/tty
 fi
 choice=1
-menu_option=2
-uninstall_option=3
 edition_label='纯网页版'
 if [[ "$edition" == full ]]; then
-    menu_option=3
-    uninstall_option=4
-    edition_label='网页版 + 脚本版'
+    edition_label='网页版 + 脚本版（一体版）'
 fi
 case "${1:-}" in
-    --original) choice=original;; --menu) choice=menu;; --uninstall) choice=uninstall;;
+    --menu) choice=menu;; --uninstall) choice=uninstall;;
     --install|--upgrade) choice=1;;
     '')
         echo "========== Vaultwarden · $edition_label =========="
-        echo ' 1) 安装 / 升级网页面板'
-        if [[ "$edition" == full ]]; then echo ' 2) 进入原始 Bash 部署脚本'; fi
-        echo " $menu_option) 已安装面板的管理菜单"
-        echo " $uninstall_option) 卸载网页面板（保留密码库和备份）"
+        echo ' 1) 安装 / 升级面板'
+        echo ' 2) 已安装面板的管理菜单'
+        echo ' 3) 卸载面板（保留密码库和备份）'
         echo ' 0) 退出'
         read -r -p '请选择 [默认 1]: ' choice <&3
         choice="${choice:-1}"
         case "$choice" in
-            "$menu_option") choice=menu;;
-            "$uninstall_option") choice=uninstall;;
-            2) choice=original;;
+            2) choice=menu;;
+            3) choice=uninstall;;
             0|1|q|Q) ;;
             *) choice=invalid;;
         esac;;
 esac
 case "$choice" in
     0|q|Q) exit 0;;
-    original)
-        [[ "$edition" == full ]] || exit 1
-        original_tmp="$(mktemp -d)"; original_archive="$(mktemp)"
-        trap 'rm -rf -- "$original_tmp"; rm -f -- "$original_archive"' EXIT
-        extract_payload "$original_tmp" "$original_archive"
-        echo '原始脚本不受网页任务锁保护，请勿与网页同时部署或恢复。'
-        bash "$original_tmp/vw_original.sh"; exit $?;;
     menu|uninstall)
         [[ -x /usr/local/bin/vwp ]] || { echo '尚未安装网页面板。'; exit 1; }
         if [[ "$choice" == uninstall ]]; then exec /usr/local/bin/vwp uninstall; fi
@@ -101,6 +83,21 @@ exec 8>/var/lib/vw-panel/install.lock
 flock -n 8 || { echo '另一个安装器正在运行。'; exit 1; }
 exec 7>/var/lib/vw-panel/operation.lock
 flock -n 7 || { echo '有网页任务正在执行，请完成后再升级。'; exit 1; }
+if [[ -f /opt/vw-panel/current/version.json ]]; then
+    installed_edition="$(python3 -c 'import json;print(json.load(open("/opt/vw-panel/current/version.json")).get("edition","full"))' 2>/dev/null || echo full)"
+    if [[ "$installed_edition" != "$edition" ]]; then
+        installed_label='网页版 + 脚本版（一体版）'
+        if [[ "$installed_edition" == web ]]; then installed_label='纯网页版'; fi
+        if [[ "${1:-}" == --upgrade ]]; then
+            echo "版本类型不一致（已安装：${installed_label}，目标：${edition_label}），拒绝跨版本自动升级。"
+            exit 1
+        fi
+        echo "检测到当前已安装「${installed_label}」，而本次安装包为「${edition_label}」。"
+        echo '两个版本各自独立发布和更新；继续将切换为此版本（保留密码库、备份和面板设置）。'
+        read -r -p '输入 y 确认切换版本 [默认取消]: ' switch_confirm <&3
+        [[ "$switch_confirm" == y || "$switch_confirm" == Y ]] || { echo '已取消，保持原版本不变。'; exit 0; }
+    fi
+fi
 if [[ -f /var/lib/vw-panel/panel.json ]]; then
     panel_port="$(python3 -c 'import json;print(json.load(open("/var/lib/vw-panel/panel.json"))["port"])')"
     echo "检测到已有面板，保留密码、端口 $panel_port 和域名配置，更新程序文件。"
@@ -217,7 +214,7 @@ fi
 rm -f "$bootstrap_secret"
 echo "面板端口：$panel_port"
 echo '终端管理菜单：sudo vwp'
-if [[ "$edition" == full ]]; then echo '原始 Bash 脚本：sudo vwp original'; fi
+if [[ "$edition" == full ]]; then echo '一体化 Bash 菜单：sudo vwp bash（与网页配置实时同步）'; fi
 echo '卸载网页面板：sudo vwp uninstall（保留密码库与备份）'
 echo '后续绑定域名：网页 → 域名与反代'
 echo '面板已设置开机启动。'

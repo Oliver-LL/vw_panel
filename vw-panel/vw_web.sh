@@ -239,7 +239,7 @@ check_dependencies() {
 # 🌟 体验升级 6: 失忆症自愈系统 (逆向重建配置)
 # ==========================================
 CONF_FILE="$HOME/.vw_deploy.conf"
-CONF_ALLOWED_KEYS="VW_DIR DOCKER_NET DOCKER_NET_OWNED CADDY_DIR CADDY_EXISTS EXISTING_CADDY_ID PROXY_MODE SKIP_CADDY EXT_PORT UNZIP_INSTALLED_BY_SCRIPT BACKUP_MODE BACKUP_REMOTE_TARGETS"
+CONF_ALLOWED_KEYS="VW_DIR DOCKER_NET DOCKER_NET_OWNED CADDY_DIR CADDY_EXISTS EXISTING_CADDY_ID PROXY_MODE SKIP_CADDY EXT_PORT UNZIP_INSTALLED_BY_SCRIPT BACKUP_MODE BACKUP_REMOTE_TARGETS PANEL_PROXY_KIND PANEL_PROXY_DIR PANEL_PROXY_TARGET"
 
 _upsert_file_var() {
     local file="$1"
@@ -534,6 +534,29 @@ is_secret_key() {
             ;;
     esac
     return 1
+}
+
+is_argon2_token() {
+    local token="$1"
+    [[ "$token" == \$argon2* || "$token" == \$\$argon2* ]]
+}
+
+_proxy_kind_label() {
+    case "$1" in
+        npm) echo "NPM" ;;
+        nginx) echo "Nginx" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+format_argon2_for_env() {
+    local token="$1"
+    local writer="$(dirname -- "${BASH_SOURCE[0]}")/web/manager.py"
+    if [ -f "$writer" ]; then
+        printf '%s' "$token"
+    else
+        printf '%s' "$token" | sed 's/\$/\$\$/g'
+    fi
 }
 
 print_config_update_message() {
@@ -923,7 +946,10 @@ caddy_manages_domain() {
     caddy_file="$CADDY_DIR/Caddyfile"
     [ -f "$caddy_file" ] || return 1
 
-    grep -Fqx "$(vw_caddy_block_begin "$domain_host")" "$caddy_file" 2>/dev/null
+    if grep -Fqx "$(vw_caddy_block_begin "$domain_host")" "$caddy_file" 2>/dev/null; then
+        return 0
+    fi
+    awk -v host="$domain_host" '$1 == host && $2 == "{" { found=1; exit } END { exit !found }' "$caddy_file" 2>/dev/null
 }
 
 # ==========================================
@@ -1723,7 +1749,9 @@ list_backup_remote_targets() {
             break
         fi
 
-        printf '%s:%s\n' "$remote_name" "$remote_dir"
+        if [ "$remote_name" != "__vwp_disabled_targets__" ]; then
+            printf '%s:%s\n' "$remote_name" "$remote_dir"
+        fi
 
         idx=$((idx + 1))
         name_key="RCLONE_REMOTE_NAME_${idx}"
@@ -2259,6 +2287,7 @@ configure_backup_remote_targets() {
     fi
 
     clear_backup_remote_env "$_BACKUP_ENV_FILE"
+    delete_env_var "$_BACKUP_ENV_FILE" "VW_PANEL_TARGETS_DISABLED"
 
     for i in "${!selected_targets[@]}"; do
         pair="${selected_targets[$i]}"
@@ -2363,6 +2392,12 @@ cleanup_generated_files() {
     UNZIP_INSTALLED_BY_SCRIPT=""
     BACKUP_MODE="none"
     BACKUP_REMOTE_TARGETS=""
+    PANEL_PROXY_KIND=""
+    PANEL_PROXY_DIR=""
+    PANEL_PROXY_TARGET=""
+    if [ "${VW_WEB_MODE:-0}" = "1" ]; then
+        rm -f /var/lib/vw-panel/application.json 2>/dev/null || true
+    fi
 }
 
 prompt_remove_empty_parent_dir() {
@@ -2405,6 +2440,11 @@ extract_domain_host() {
 }
 
 set_env_var() {
+    local writer="$(dirname -- "${BASH_SOURCE[0]}")/web/manager.py"
+    if [ -f "$writer" ]; then
+        VW_ENV_VAL="$3" python3 "$writer" --set-env "$1" "$2"
+        return $?
+    fi
     _upsert_file_var "$1" "$2" "$3"
 }
 
@@ -3134,7 +3174,11 @@ show_dashboard_summary() {
     echo -e "  ▶ 备份状态:  ${backup_state}"
 
     current_domain_host=$(extract_domain_host "$(get_env_var "$_VW_ENV_FILE" "DOMAIN")")
-    if [ "$PROXY_MODE" == "docker_ext" ]; then
+    if [ "$PANEL_PROXY_KIND" == "npm" ]; then
+        proxy_state="${GREEN}🟢 面板托管 NPM 反代${NC}"
+    elif [ "$PANEL_PROXY_KIND" == "nginx" ]; then
+        proxy_state="${GREEN}🟢 面板托管 Nginx 反代${NC}"
+    elif [ "$PROXY_MODE" == "docker_ext" ]; then
         proxy_state="${YELLOW}🟡 外部容器反代${NC}"
     elif [ "$PROXY_MODE" == "host_ext" ]; then
         proxy_state="${YELLOW}🟡 宿主机反代${NC}"
@@ -3155,7 +3199,7 @@ show_dashboard_summary() {
     echo -e "  ▶ 代理状态:  ${proxy_state}"
 
     current_token=$(get_env_var "$_VW_ENV_FILE" "ADMIN_TOKEN")
-    if [[ "$current_token" == \$\$argon2* ]]; then
+    if is_argon2_token "$current_token"; then
         security_state="${GREEN}🟢 ADMIN_TOKEN 已加密${NC}"
     elif [ -n "$current_token" ]; then
         security_state="${YELLOW}🟡 ADMIN_TOKEN 未加密${NC}"
@@ -3263,7 +3307,7 @@ show_menu() {
     echo -e "${CYAN}【首次部署】${NC}"
     echo -e " 1) 🏗️  生成主服务配置"
     echo -e " 2) 🗂️  初始化备份服务"
-    echo -e " 3) ☁️  配置 Rclone 远程存储（启动备份前必做）"
+    echo -e " 3) ☁️  配置 Rclone 远程存储（按需配置远程同步）"
     echo -e ""
     echo -e "${CYAN}【服务控制】${NC}"
     echo -e " 4) 🚀 启动或重启主服务"
@@ -3746,6 +3790,11 @@ TIMEZONE=$backup_timezone
 EOF
     chmod 600 "$_BACKUP_ENV_FILE" 2>/dev/null || true
 
+    local backup_mount_dest="/bitwarden/backup"
+    if [ "${VW_WEB_MODE:-0}" = "1" ]; then
+        backup_mount_dest="/vwp/backups"
+    fi
+
     cat <<EOF > "$_VW_BACKUP_COMPOSE_FILE"
 services:
   backup:
@@ -3756,7 +3805,7 @@ services:
       - ./backup.env
     volumes:
       - ../vaultwarden/data:/bitwarden/data:ro
-      - ./backups:/bitwarden/backup
+      - ./backups:${backup_mount_dest}
       - ./vw-backup-config:/config
     networks:
       - $DOCKER_NET
@@ -4104,7 +4153,7 @@ encrypt_token() {
         return
     fi
 
-    if [[ "$CURRENT_TOKEN" == \$\$argon2* ]]; then
+    if is_argon2_token "$CURRENT_TOKEN"; then
         echo -e "${GREEN}✅ ADMIN_TOKEN 已经是 Argon2 密文状态，无需重复加密。${NC}"
         return
     fi
@@ -4114,7 +4163,7 @@ encrypt_token() {
     ENCRYPTED_TOKEN=$(hash_admin_token_with_docker "$CURRENT_TOKEN" || true)
             
     if [[ -n "$ENCRYPTED_TOKEN" && "$ENCRYPTED_TOKEN" == \$argon2id* ]]; then
-        ESCAPED_TOKEN=$(echo "$ENCRYPTED_TOKEN" | sed 's/\$/\$\$/g')
+        ESCAPED_TOKEN=$(format_argon2_for_env "$ENCRYPTED_TOKEN")
         set_env_var "$_VW_ENV_FILE" "ADMIN_TOKEN" "$ESCAPED_TOKEN"
         echo -e "${GREEN}✅ Token 自动离线加密成功！已安全覆盖原本的明文记录。${NC}"
     else
@@ -4137,7 +4186,7 @@ encrypt_token() {
         fi
         
         if [[ -n "$ENCRYPTED_TOKEN" ]]; then
-            ESCAPED_TOKEN=$(echo "$ENCRYPTED_TOKEN" | sed 's/\$/\$\$/g')
+            ESCAPED_TOKEN=$(format_argon2_for_env "$ENCRYPTED_TOKEN")
             set_env_var "$_VW_ENV_FILE" "ADMIN_TOKEN" "$ESCAPED_TOKEN"
             echo -e "${GREEN}✅ Token 官方交互式加密成功！${NC}"
         else
@@ -4334,7 +4383,7 @@ modify_core_config() {
                         ENCRYPTED_TOKEN=$(hash_admin_token_with_docker "$RAW_TOKEN" || true)
                         
                         if [[ -n "$ENCRYPTED_TOKEN" && "$ENCRYPTED_TOKEN" == \$argon2id* ]]; then
-                            val=$(echo "$ENCRYPTED_TOKEN" | sed 's/\$/\$\$/g')
+                            val=$(format_argon2_for_env "$ENCRYPTED_TOKEN")
                             echo -e "${GREEN}✅ 新密码离线加密完成！${NC}"
                             break
                         else
@@ -4349,7 +4398,7 @@ modify_core_config() {
                             if docker exec "$VW_CONTAINER_NAME" test -f /tmp/hash_output.txt 2>/dev/null; then
                                 ENCRYPTED_TOKEN=$(docker exec "$VW_CONTAINER_NAME" cat /tmp/hash_output.txt | grep 'ADMIN_TOKEN=' | cut -d"'" -f2 | tr -d '\r')
                                 docker exec "$VW_CONTAINER_NAME" rm -f /tmp/hash_output.txt 2>/dev/null || true
-                                val=$(echo "$ENCRYPTED_TOKEN" | sed 's/\$/\$\$/g')
+                                val=$(format_argon2_for_env "$ENCRYPTED_TOKEN")
                                 break
                             else
                                 echo -e "${RED}❌ 密码提取失败，操作已取消。${NC}"
@@ -4374,7 +4423,10 @@ modify_core_config() {
             NEW_DOMAIN=$(extract_domain_host "$val")
             set_env_var "$target_file" "$key" "$val"
 
-            if [ "$PROXY_MODE" == "docker_ext" ]; then
+            if [ "$PANEL_PROXY_KIND" == "npm" ] || [ "$PANEL_PROXY_KIND" == "nginx" ]; then
+                echo -e "${YELLOW}💡 当前服务使用网页面板托管的 $(_proxy_kind_label "$PANEL_PROXY_KIND") 反向代理。${NC}"
+                echo -e "${GREEN}👉 核心域名已写入 vaultwarden.env；请前往网页面板「基础与配置」点击“应用配置”同步更新代理规则与证书。${NC}"
+            elif [ "$PROXY_MODE" == "docker_ext" ]; then
                 echo -e "${YELLOW}💡 当前服务处于【纯内网容器桥接模式】。${NC}"
                 echo -e "${GREEN}👉 核心配置已更新。请务必前往您的外部反代面板 (如 1Panel/NPM)，将反代域名同步修改为: ${NEW_DOMAIN}，目标地址保持 http://vaultwarden:80 不变。${NC}"
             elif [ "$PROXY_MODE" == "host_ext" ]; then
@@ -5002,7 +5054,12 @@ show_info() {
     CURRENT_PUBLIC_IP=$(get_public_ipv4)
     
     # 针对不同反代模式给予保姆级连接向导
-    if [ "$PROXY_MODE" == "docker_ext" ]; then
+    if [ "$PANEL_PROXY_KIND" == "npm" ] || [ "$PANEL_PROXY_KIND" == "nginx" ]; then
+        echo -e "\n${CYAN}🛠️ 面板托管反代信息:${NC}"
+        echo -e "👉 当前运行模式：网页面板托管 ${GREEN}$(_proxy_kind_label "$PANEL_PROXY_KIND")${NC} 反代（目录: ${PANEL_PROXY_DIR:-未知}）。"
+        echo -e "👉 管理后台地址: ${GREEN}$CURRENT_DOMAIN/admin${NC}"
+        echo -e "👉 域名当前解析: ${GREEN}${CURRENT_DOMAIN_IP:-未知}${NC} / 本机公网 IP: ${GREEN}${CURRENT_PUBLIC_IP:-未知}${NC}"
+    elif [ "$PROXY_MODE" == "docker_ext" ]; then
         echo -e "\n${CYAN}🛠️ 外部反代配置指南:${NC}"
         echo -e "👉 当前运行模式：纯内网容器桥接。"
         echo -e "👉 请在您的容器化反代面板（如 1Panel / NPM）中，将目标地址填写为：${GREEN}http://vaultwarden:80${NC}"
@@ -5018,7 +5075,7 @@ show_info() {
     fi
     
     TOKEN_CHECK=$(get_env_var "$_VW_ENV_FILE" "ADMIN_TOKEN")
-    if [[ "$TOKEN_CHECK" == \$\$argon2* ]]; then
+    if is_argon2_token "$TOKEN_CHECK"; then
         echo -e "${YELLOW}管理后台状态:${NC} ${GREEN}[密码已安全离线加密]${NC}"
     else
         echo -e "${YELLOW}管理后台状态:${NC} ${RED}[当前仍为明文配置，建议执行步骤 9 加密]${NC}"
@@ -5185,8 +5242,20 @@ uninstall_core_service() {
         fi
     fi
 
+    if [ -n "$PANEL_PROXY_KIND" ] && [ -n "$PANEL_PROXY_DIR" ] && [ -d "$PANEL_PROXY_DIR" ]; then
+        echo -e "${YELLOW}正在清理网页面板托管的 $(_proxy_kind_label "$PANEL_PROXY_KIND") 反代服务...${NC}"
+        if [ -f "$PANEL_PROXY_DIR/docker-compose.yml" ]; then
+            compose_down_dir "$PANEL_PROXY_DIR" -v
+        fi
+        cd / && rm -rf "$PANEL_PROXY_DIR"
+        echo -e "${GREEN}✅ 面板托管反代已清理。${NC}"
+    fi
+
     rm -f "$_VW_COMPOSE_FILE" "$_VW_ENV_FILE" 2>/dev/null || true
     cd / && rm -rf "$_VW_APP_DIR"
+    if [ "${VW_WEB_MODE:-0}" = "1" ]; then
+        rm -f /var/lib/vw-panel/application.json 2>/dev/null || true
+    fi
     echo -e "${GREEN}✅ Vaultwarden 主服务与数据已清除。${NC}"
     return 0
 }

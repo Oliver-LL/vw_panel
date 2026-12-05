@@ -4,43 +4,56 @@ panel_root=/opt/vw-panel
 panel_state=/var/lib/vw-panel
 edition_label='纯网页版'
 has_scripts=false
-if [[ -f "$panel_root/current/vw_original.sh" ]]; then
-    edition_label='网页版 + 脚本版'
+if [[ -f "$panel_root/current/vw_web.sh" ]]; then
+    edition_label='网页版 + 脚本版（一体版）'
     has_scripts=true
 fi
 case "${1:-menu}" in
-    original|bash)
+    bash)
         if [[ "$has_scripts" != true ]]; then
-            echo '此入口仅适用于完整版。'
+            echo '此入口仅适用于网页版 + 脚本版（一体版）。'
             exit 1
         fi;;
+    original)
+        echo '已移除不兼容网页格式的原始脚本入口。'
+        if [[ "$has_scripts" == true ]]; then
+            echo '请使用 sudo vwp bash 进入与网页配置完全兼容同步的一体化菜单；如需独立脚本版请单独下载 vw_original.sh。'
+        else
+            echo '当前为纯网页版；如需独立脚本版请单独下载 vw_original.sh。'
+        fi
+        exit 1;;
 esac
 need_root() { [[ "$EUID" -eq 0 ]] || { echo '请使用 sudo vwp。'; exit 1; }; }
 menu() {
     local uninstall_option=10 check_option=11 update_option=12
     if [[ "$has_scripts" == true ]]; then
-        uninstall_option=12
-        check_option=13
-        update_option=14
+        uninstall_option=11
+        check_option=12
+        update_option=13
     fi
     while true; do
+        local is_protected=false
+        if [[ -f "$panel_state/panel.json" ]] && grep -q '"protected": true' "$panel_state/panel.json"; then
+            is_protected=true
+        fi
         echo; echo "========== Vaultwarden · $edition_label =========="
         echo ' 1) 面板地址与信息'; echo ' 2) 查看面板状态'; echo ' 3) 启动面板'; echo ' 4) 停止面板'
         echo ' 5) 重启面板'; echo ' 6) 查看面板日志'; echo ' 7) 重设面板密码（回车随机）'
-        echo ' 8) 修改面板端口（回车随机）'; echo ' 9) 设置面板域名'
+        echo ' 8) 修改面板端口（回车随机）'; echo ' 9) 登记面板可信域名（用于已有反代）'
         if [[ "$has_scripts" == true ]]; then
-            echo '10) 进入 Bash 部署菜单（共享网页配置）'
-            echo '11) 进入原始 Bash 快照'
+            echo '10) 进入一体化 Bash 菜单（与网页配置完全兼容同步）'
         fi
         echo "$uninstall_option) 卸载网页面板（保留密码库与备份）"
         echo "$check_option) 检查面板更新"
         echo "$update_option) 升级网页面板"
-        if [[ -f "$panel_state/panel.json" ]] && grep -q '"protected": true' "$panel_state/panel.json"; then
+        if [[ "$is_protected" == true ]]; then
             echo ' p) 恢复面板 IP 直连'
         fi
         echo ' r) 检测并修复面板反代'
         echo ' 0) 退出'
-        read -r -p "请选择 [0-$update_option]: " option || return
+        local prompt_extra='r'
+        if [[ "$is_protected" == true ]]; then prompt_extra='p/r'; fi
+        read -r -p "请选择 [0-$update_option, $prompt_extra]: " option || return
         case "$option" in
             1) "$0" info;; 2) "$0" status || true;; 3) "$0" start;; 4) "$0" stop;; 5) "$0" restart;;
             6) "$0" logs;; 7) "$0" password;; 8) read -r -p '新端口 [回车随机]: ' value; "$0" port "$value";;
@@ -49,16 +62,15 @@ menu() {
             "$check_option") "$0" check-update || true;;
             "$update_option") "$0" update || true;;
             10) "$0" bash;;
-            11) "$0" original;;
-            p) "$0" public || true;;
-            r) "$0" repair-proxy || true;;
+            p|P) "$0" public || true;;
+            r|R) "$0" repair-proxy || true;;
             0|q|Q) return;;
             *) echo '请选择正确的编号。';;
         esac
     done
 }
 case "${1:-menu}" in
-    original|bash|password|port|domain|public|repair-proxy|uninstall|restart|stop|start)
+    bash|password|port|domain|public|repair-proxy|uninstall|restart|stop|start)
         need_root
         if [[ -f "$panel_root/current/web/updater.py" ]]; then
             python3 "$panel_root/current/web/updater.py" busy --state-dir "$panel_state"
@@ -66,15 +78,6 @@ case "${1:-menu}" in
 esac
 case "${1:-menu}" in
     menu) need_root; menu;;
-    original)
-        need_root
-        export HOME=/root
-        echo '原始快照未修改：能识别部署目录和容器，但网页配置的引号格式可能导致部分状态显示或操作不准确。'
-        echo '推荐使用 vwp bash 进入共享网页配置的兼容菜单。'
-        exec 9>"$panel_state/operation.lock"; flock -n 9 || { echo '有网页任务正在运行。'; exit 1; }
-        read -r -p '输入 y 进入原始脚本 [默认取消]: ' confirm
-        [[ "$confirm" == y || "$confirm" == Y ]] || exit 0
-        exec bash "$panel_root/current/vw_original.sh";;
     bash)
         need_root
         export HOME=/root
@@ -164,8 +167,8 @@ for origin in c.get('origins',[]):print('域名访问：'+origin)
 print('密码仅在安装或重设时显示，忘记后可执行 sudo vwp password。')
 PY
         echo '管理菜单：sudo vwp | 卸载面板：sudo vwp uninstall'
-        if [[ "$has_scripts" == true ]]; then echo '原始脚本：sudo vwp original'; fi;;
-    *) echo '命令：menu、info、status、start、stop、restart、logs、password、port、domain、repair-proxy、check-update、update、uninstall'
-       if [[ "$has_scripts" == true ]]; then echo '脚本命令：original、bash'; fi
+        if [[ "$has_scripts" == true ]]; then echo '一体化 Bash 菜单：sudo vwp bash'; fi;;
+    *) echo '命令：menu、info、status、start、stop、restart、logs、password、port、domain、public、repair-proxy、check-update、update、uninstall'
+       if [[ "$has_scripts" == true ]]; then echo '脚本命令：bash'; fi
        exit 1;;
 esac
