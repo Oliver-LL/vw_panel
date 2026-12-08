@@ -935,7 +935,7 @@ body.version-popover-open aside {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 max(40px, calc((100% - 1680px) / 2 + 40px));
+  padding: 0 32px;
   font-size: 12.5px;
   color: var(--muted);
 }
@@ -1062,9 +1062,7 @@ main {
   display: flex;
   flex-direction: column;
   width: 100%;
-  max-width: 1680px;
-  margin: 0 auto;
-  padding: 32px 40px 28px;
+  padding: 28px 32px 24px;
 }
 
 main > section[data-view] {
@@ -3213,6 +3211,42 @@ footer {
 }
 
 /* ---------- Responsive Breakpoints ---------- */
+
+@media (min-width: 1800px) {
+  .topbar {
+    padding: 0 36px;
+  }
+
+  main {
+    padding: 32px 36px 28px;
+  }
+
+  .status-grid,
+  .quick-grid,
+  .domain-access-grid {
+    gap: 20px;
+  }
+
+  .access-addresses {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 0;
+  }
+
+  .access-address-row {
+    padding: 16px 24px;
+  }
+
+  .access-address-row + .access-address-row {
+    border-top: 0;
+    border-left: 1px solid var(--line-soft);
+  }
+
+  .feature-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 10px;
+  }
+}
 
 @media (max-width: 1120px) {
   .quick-grid {
