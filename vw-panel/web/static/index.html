@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Vaultwarden · 管理中心</title>
-  <link rel="stylesheet" href="/style.css?v=0.8.0">
-  <script src="/app.js?v=0.8.0" defer></script>
+  <link rel="stylesheet" href="/style.css?v=0.8.1">
+  <script src="/app.js?v=0.8.1" defer></script>
 </head>
 <body>
   <div class="ambient-mesh" aria-hidden="true"><i class="mesh-a"></i><i class="mesh-b"></i><i class="mesh-c"></i></div>
@@ -151,7 +151,7 @@
         <details id="version-menu">
           <summary id="check-updates" class="version update-version" aria-label="查看版本和更新" aria-haspopup="dialog" aria-controls="panel-update">
             <span>VW PANEL</span>
-            <span class="version-pill"><b id="panel-version">0.8.0</b><i id="update-dot" hidden></i></span>
+            <span class="version-pill"><b id="panel-version">0.8.1</b><i id="update-dot" hidden></i></span>
           </summary>
           <section id="panel-update" class="panel-update glass-tile" role="dialog" aria-labelledby="update-heading" tabindex="-1">
             <header class="version-popover-head">
@@ -159,7 +159,7 @@
               <button id="refresh-updates" type="button" aria-label="重新检查更新" title="重新检查更新"><svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-15.5-6.3L3 8m0-5v5h5M3 12a9 9 0 0 0 15.5 6.3L21 16m0 5v-5h-5"/></svg></button>
             </header>
             <div class="version-popover-release">
-              <strong id="popover-current">v0.8.0</strong>
+              <strong id="popover-current">v0.8.1</strong>
               <p>最新版本：<span id="popover-latest">检查中…</span></p>
             </div>
             <div class="version-popover-status" role="status">
@@ -187,10 +187,11 @@
         </div>
         <div class="topbar-right">
           <a id="topbar-task-pill" class="task-pill" href="#tasks" hidden><i class="mini-spinner" aria-hidden="true"></i><span id="topbar-task-label">后台任务执行中</span></a>
-          <span class="online"><i class="dot" aria-hidden="true"></i>面板已连接</span>
-          <button id="theme-quick-toggle" class="secondary compact desktop-only" type="button" aria-label="切换外观材质" title="在 Pro Dark 与阳极氧化铝材质间切换">
+          <button id="theme-quick-toggle" class="secondary compact desktop-only theme-switch-btn" type="button" aria-label="切换外观材质" title="在 Pro Dark 与阳极氧化铝材质间切换">
             <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 8l6-3M12 13l8-4M12 18l6-3"/></svg>
+            <span class="theme-switch-prefix">材质</span>
             <span id="theme-quick-label">钛金属玻璃</span>
+            <svg class="btn-svg theme-switch-swap" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 15 5 5 5-5M7 9l5-5 5 5"/></svg>
           </button>
           <button id="refresh" class="secondary compact" type="button" aria-label="刷新状态">
             <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-15.5-6.3L3 8m0-5v5h5M3 12a9 9 0 0 0 15.5 6.3L21 16m0 5v-5h-5"/></svg>
@@ -205,20 +206,10 @@
 
         <!-- 1. 运行概览 -->
         <section data-view="overview">
-          <div class="page-title list-page-title">
-            <div>
-              <h1>运行概览</h1>
-              <p class="muted" id="overview-subtitle">实时查看密码库运行状态、安全防护与备份归档。</p>
-            </div>
-            <div class="page-header-actions">
-              <button type="button" class="secondary compact" id="overview-copy-vault" data-copy-text="vault-url" hidden>
-                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                复制地址
-              </button>
-              <a id="overview-open-vault" class="primary compact" target="_blank" rel="noopener noreferrer" hidden>
-                打开密码库 <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
-              </a>
-            </div>
+          <div class="page-title">
+            <p class="eyebrow">OVERVIEW</p>
+            <h1>运行概览</h1>
+            <p class="muted" id="overview-subtitle">实时查看密码库运行状态、安全防护与备份归档。</p>
           </div>
 
           <div class="overview-bento status-grid">
@@ -242,29 +233,47 @@
                     </span>
                   </div>
                   <div class="vault-hero-copy">
-                    <div id="overview-hero-badge" class="hero-status-line"><i class="dot" aria-hidden="true"></i><span>正在检查服务</span></div>
+                    <div id="overview-hero-badge" class="hero-status-line"><i class="dot" aria-hidden="true"></i><span id="vault-state">正在读取</span></div>
                     <div id="overview-hero-domain" class="hero-domain">读取中…</div>
-                    <p id="overview-hero-meta" class="hero-meta">正在读取容器与反代拓扑</p>
+                    <p id="overview-hero-meta" class="hero-meta"><span id="vault-detail">正在检查容器状态</span><span id="overview-hero-dir"></span></p>
                   </div>
                 </div>
-                <a id="overview-open-admin" class="secondary compact" target="_blank" rel="noopener noreferrer" hidden>管理后台 ↗</a>
+                <div class="vault-hero-actions">
+                  <a id="open-vault" class="primary compact" target="_blank" rel="noopener noreferrer" hidden>
+                    打开密码库 <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
+                  </a>
+                  <a id="open-vault-admin" class="secondary compact" target="_blank" rel="noopener noreferrer" hidden>管理后台 ↗</a>
+                </div>
+              </div>
+
+              <div class="hero-endpoints">
+                <div class="hero-endpoint-item">
+                  <span class="hero-endpoint-label">密码库</span>
+                  <span id="vault-url" class="mono-text">完成配置后显示</span>
+                  <button type="button" class="ghost compact hero-copy-btn" id="copy-vault-url" data-copy-text="vault-url" aria-label="复制密码库地址" hidden>复制</button>
+                </div>
+                <div class="hero-endpoint-item">
+                  <span class="hero-endpoint-label">管理后台</span>
+                  <span id="vault-admin-url" class="mono-text">完成配置后显示</span>
+                  <button type="button" class="ghost compact hero-copy-btn" id="copy-vault-admin-url" data-copy-text="vault-admin-url" aria-label="复制管理后台地址" hidden>复制</button>
+                </div>
               </div>
 
               <div class="vault-hero-stats">
-                <div class="hero-stat-cell">
-                  <span class="hero-stat-label">密码库服务</span>
-                  <h2 id="vault-state">正在读取</h2>
-                  <p id="vault-detail">正在检查容器状态</p>
-                </div>
                 <div class="hero-stat-cell">
                   <span class="hero-stat-label">反代与入口</span>
                   <strong id="overview-proxy-mode">—</strong>
                   <p id="overview-proxy-detail">等待读取配置</p>
                 </div>
                 <div class="hero-stat-cell">
-                  <span class="hero-stat-label">管理后台口令</span>
+                  <span class="hero-stat-label">管理口令</span>
                   <strong id="overview-admin-status">—</strong>
                   <p id="overview-admin-detail">离线 Argon2id 哈希</p>
+                </div>
+                <div class="hero-stat-cell">
+                  <span class="hero-stat-label">邮件与推送</span>
+                  <strong id="overview-mail-status">—</strong>
+                  <p id="overview-mail-detail">等待读取服务配置</p>
                 </div>
               </div>
             </article>
@@ -310,7 +319,10 @@
                   <span id="overview-archive-zip" class="archive-seg seg-primary"></span>
                   <span id="overview-archive-7z" class="archive-seg seg-green"></span>
                 </div>
-                <p id="latest-detail">正在读取本机归档记录</p>
+                <div class="archive-bar-foot">
+                  <p id="latest-detail">正在读取本机归档记录</p>
+                  <div id="overview-archive-legend" class="archive-legend" aria-label="归档格式分布"></div>
+                </div>
               </article>
             </div>
           </div>
@@ -363,6 +375,7 @@
                 <strong>部署 / 应用配置</strong>
                 <small>保存配置后，在这里使它生效</small>
               </span>
+              <span id="action-badge-deploy" class="action-meta-pill" hidden></span>
               <span class="arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m9 6 6 6-6 6"/></svg></span>
             </button>
             <button class="action-card glass-tile" type="button" data-task="backup-now">
@@ -371,6 +384,7 @@
                 <strong>立即备份</strong>
                 <small>立即向已启用的目标生成备份</small>
               </span>
+              <span id="action-badge-backup" class="action-meta-pill" hidden></span>
               <span class="arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m9 6 6 6-6 6"/></svg></span>
             </button>
             <button class="action-card glass-tile" type="button" data-task="upgrade">
@@ -379,6 +393,7 @@
                 <strong>升级密码库</strong>
                 <small>拉取最新镜像并重新启动</small>
               </span>
+              <span id="action-badge-upgrade" class="action-meta-pill" hidden></span>
               <span class="arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m9 6 6 6-6 6"/></svg></span>
             </button>
             <button class="action-card glass-tile" type="button" data-task="stop">
@@ -387,33 +402,43 @@
                 <strong>停止服务</strong>
                 <small>暂停密码库，数据仍保留</small>
               </span>
+              <span id="action-badge-stop" class="action-meta-pill" hidden></span>
               <span class="arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m9 6 6 6-6 6"/></svg></span>
             </button>
           </div>
 
-          <div class="access-strip access-addresses">
-            <div class="access-address-row">
-              <div class="access-address-info">
-                <span class="dot" aria-hidden="true"></span>
-                <strong>密码库访问地址</strong>
-                <span id="vault-url" class="mono-text">完成配置后显示</span>
+          <div class="overview-insights-grid">
+            <article class="card glass-tile insight-card">
+              <div class="insight-head">
+                <div>
+                  <h2>安全基线检查</h2>
+                  <p id="overview-checklist-summary" class="muted">基于当前服务器真实配置实时计算</p>
+                </div>
+                <span id="overview-checklist-badge" class="badge">—</span>
               </div>
-              <div class="access-address-actions">
-                <button type="button" class="ghost compact" id="copy-vault-url" data-copy-text="vault-url" hidden>复制</button>
-                <a id="open-vault" class="secondary compact" target="_blank" rel="noopener noreferrer" hidden>打开密码库 ↗</a>
+              <div id="overview-security-list" class="insight-list"></div>
+            </article>
+
+            <article class="card glass-tile insight-card">
+              <div class="insight-head">
+                <div>
+                  <h2>备份目标与任务</h2>
+                  <p id="overview-targets-summary" class="muted">正在读取投递目标</p>
+                </div>
+                <a href="#targets" class="link-action">管理目标 →</a>
               </div>
-            </div>
-            <div class="access-address-row">
-              <div class="access-address-info">
-                <span class="dot" aria-hidden="true"></span>
-                <strong>密码库管理后台</strong>
-                <span id="vault-admin-url" class="mono-text">完成配置后显示</span>
+              <div id="overview-targets-list" class="insight-list"></div>
+              <div class="insight-task-bar">
+                <div class="insight-task-copy">
+                  <span class="insight-task-label">最近任务</span>
+                  <strong id="overview-last-task-title">暂无后台任务记录</strong>
+                </div>
+                <div class="insight-task-right">
+                  <span id="overview-last-task-badge" class="badge">空闲</span>
+                  <a href="#tasks" class="ghost compact">日志 ↗</a>
+                </div>
               </div>
-              <div class="access-address-actions">
-                <button type="button" class="ghost compact" id="copy-vault-admin-url" data-copy-text="vault-admin-url" hidden>复制</button>
-                <a id="open-vault-admin" class="secondary compact" target="_blank" rel="noopener noreferrer" hidden>打开管理后台 ↗</a>
-              </div>
-            </div>
+            </article>
           </div>
         </section>
 
@@ -1520,12 +1545,15 @@
           </div>
 
           <article class="card appearance-card glass-tile">
-            <div class="card-heading">
-              <span class="number" aria-hidden="true"><svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 8l6-3M12 13l8-4M12 18l6-3"/></svg></span>
-              <div>
-                <h2>外观与材质</h2>
-                <p>选择你偏好的视觉材质，立即生效并保存在当前浏览器。</p>
+            <div class="appearance-intro">
+              <div class="card-heading">
+                <span class="number" aria-hidden="true"><svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 8l6-3M12 13l8-4M12 18l6-3"/></svg></span>
+                <div>
+                  <h2>外观与材质</h2>
+                  <p>选择你偏好的视觉材质，立即生效并保存在当前浏览器。</p>
+                </div>
               </div>
+              <span id="appearance-active-badge" class="badge">当前：钛金属玻璃</span>
             </div>
             <div class="theme-grid" role="radiogroup" aria-label="面板外观材质">
               <button type="button" class="theme-option" role="radio" aria-checked="true" data-theme-choice="pro-dark">
@@ -1643,7 +1671,7 @@
 
         <footer>
           <span>Vaultwarden 管理中心</span>
-          <span>为你的私人密码库而造 · v0.8.0</span>
+          <span>为你的私人密码库而造 · v0.8.1</span>
         </footer>
       </main>
     </div>

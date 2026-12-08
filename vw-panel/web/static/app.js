@@ -258,6 +258,8 @@ function applyPanelTheme(theme, { persist = true, notify = false } = {}) {
   });
   const quickLabel = $('theme-quick-label');
   if (quickLabel) quickLabel.textContent = meta.short;
+  const activeBadge = $('appearance-active-badge');
+  if (activeBadge) activeBadge.textContent = '当前：' + meta.short;
   const quickBtn = $('theme-quick-toggle');
   if (quickBtn) {
     const other = next === 'titanium' ? PANEL_THEMES['pro-dark'].short : PANEL_THEMES.titanium.short;
@@ -1356,21 +1358,48 @@ function renderVaultAddresses() {
     else link.removeAttribute('href');
   }
   $('open-vault-admin').title = cfg?.admin_set ? '使用密码库管理口令登录' : '需先设置密码库管理口令';
-  const overviewCopy = $('overview-copy-vault');
-  if (overviewCopy) overviewCopy.hidden = !url;
-  for (const [id, value] of [
-    ['overview-open-vault', url?.href],
-    ['overview-open-admin', admin],
-  ]) {
-    const link = $(id);
-    if (!link) continue;
-    link.hidden = !value;
-    if (value) link.href = value;
-    else link.removeAttribute('href');
+}
+
+const REMOTE_TYPE_LABELS = {
+  local: '本机目录',
+  s3: 'S3 / R2',
+  webdav: 'WebDAV',
+  sftp: 'SFTP',
+  ftp: 'FTP',
+  drive: 'Google Drive',
+  onedrive: 'OneDrive',
+  dropbox: 'Dropbox',
+};
+
+let lastSecurityChecklistKey = '';
+let lastOverviewTargetsKey = '';
+let lastArchiveLegendKey = '';
+
+function setActionMetaPill(id, text, tone = '') {
+  const pill = $(id);
+  if (!pill) return;
+  pill.hidden = !text;
+  pill.textContent = text || '';
+  pill.classList.remove('is-good', 'is-warn');
+  if (tone) pill.classList.add(tone);
+}
+
+function createCheckIconSvg(ok) {
+  const svg = createSvgNode('svg', {
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '2.6',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  });
+  if (ok) {
+    svg.append(createSvgNode('path', { d: 'm5 12 5 5L20 7' }));
+  } else {
+    svg.append(createSvgNode('circle', { cx: '12', cy: '12', r: '3', fill: 'currentColor', stroke: 'none' }));
   }
-  if ($('overview-open-admin')) {
-    $('overview-open-admin').title = cfg?.admin_set ? '使用密码库管理口令登录' : '需先设置密码库管理口令';
-  }
+  return svg;
 }
 
 function syncOverviewAppleVisuals() {
@@ -1390,6 +1419,8 @@ function syncOverviewAppleVisuals() {
   const active = !stateUnknown && core?.State === 'running';
   const stopped = !stateUnknown && !!core && !active;
   const backupActive = !stateUnknown && backup?.State === 'running';
+  const corePending = cfg?.application?.core === 'pending';
+  const backupPending = cfg?.application?.backup === 'pending';
 
   const orbState = active ? 'is-running' : stopped ? 'is-stopped' : 'is-idle';
   orb.classList.remove('is-running', 'is-stopped', 'is-idle');
@@ -1399,20 +1430,6 @@ function syncOverviewAppleVisuals() {
   if (heroBadge) {
     heroBadge.classList.remove('is-running', 'is-stopped', 'is-idle');
     heroBadge.classList.add(orbState);
-    const label = heroBadge.querySelector('span');
-    if (label) {
-      label.textContent = active
-        ? '服务正常运行中'
-        : stopped
-        ? '服务已暂停'
-        : stateUnknown
-        ? environment?.docker_installed === false
-          ? 'Docker 未就绪'
-          : '等待读取状态'
-        : cfg?.configured
-        ? '配置已就绪 · 待部署'
-        : '尚未部署';
-    }
   }
 
   const heroDomain = $('overview-hero-domain');
@@ -1420,21 +1437,9 @@ function syncOverviewAppleVisuals() {
     heroDomain.textContent = parsedUrl ? parsedUrl.host : rawDomain || (cfg ? '尚未配置密码库域名' : '读取中…');
   }
 
-  const heroMeta = $('overview-hero-meta');
-  if (heroMeta) {
-    if (active) {
-      const parts = [core.Status || '运行中'];
-      if (cfg?.directory) parts.push(cfg.directory);
-      heroMeta.textContent = parts.join(' · ');
-    } else if (stopped) {
-      heroMeta.textContent = (core.Status || '容器已停止') + ' · 可随时一键恢复运行';
-    } else if (stateUnknown && environment?.message) {
-      heroMeta.textContent = environment.message;
-    } else if (cfg?.configured) {
-      heroMeta.textContent = cfg.admin_set ? '已完成基本配置与管理口令，可前往部署' : '已保存基本配置，请补充管理口令后部署';
-    } else {
-      heroMeta.textContent = '在「密码库配置」填写域名与反代方式后即可一键启动';
-    }
+  const heroDir = $('overview-hero-dir');
+  if (heroDir) {
+    heroDir.textContent = (active || stopped) && cfg?.directory ? ' · ' + cfg.directory : '';
   }
 
   const subtitle = $('overview-subtitle');
@@ -1474,6 +1479,25 @@ function syncOverviewAppleVisuals() {
     adminDetailEl.textContent = adminSet ? '离线 Argon2id 哈希' : '建议设置 /admin 口令';
   }
 
+  const mailStatusEl = $('overview-mail-status');
+  const mailDetailEl = $('overview-mail-detail');
+  if (mailStatusEl && mailDetailEl) {
+    if (!cfg) {
+      mailStatusEl.textContent = '—';
+      mailDetailEl.textContent = '等待读取服务配置';
+    } else {
+      const smtpOn = !!cfg.core?.SMTP_HOST;
+      const pushOn = !!cfg.extras?.push?.enabled;
+      const notifyOn = cfg.extras?.notifications?.MAIL_SMTP_ENABLE === 'true';
+      mailStatusEl.textContent = smtpOn ? 'SMTP 已连接' : notifyOn ? '仅备份通知' : '未配置';
+      mailStatusEl.classList.toggle('good', smtpOn);
+      const parts = [];
+      if (smtpOn) parts.push(cfg.core.SMTP_HOST);
+      parts.push(pushOn ? '移动推送已开启' : '推送未开启');
+      mailDetailEl.textContent = parts.join(' · ');
+    }
+  }
+
   const backupCronEl = $('overview-backup-cron');
   if (backupCronEl) {
     backupCronEl.textContent = cfg?.backup_configured && cfg.backup?.CRON ? cfg.backup.CRON : '未配置';
@@ -1488,23 +1512,72 @@ function syncOverviewAppleVisuals() {
     }
   }
 
+  // Real 5-point security readiness ring + clickable checklist card
   const ringProgress = $('security-ring-progress');
   const ringScore = $('security-ring-score');
   const ringRatio = $('security-ring-ratio');
   const ringLabel = $('security-ring-label');
   const ringHint = $('security-ring-hint');
   if (cfg && ringProgress && ringScore && ringRatio && ringLabel && ringHint) {
-    const panelHardened = Boolean(
-      settingsSnapshot?.protected ||
-        settingsSnapshot?.panel_route?.domain ||
+    const panelHttps = Boolean(
+      settingsSnapshot?.panel_route?.domain ||
         (settingsSnapshot?.origins || []).some(origin => typeof origin === 'string' && origin.startsWith('https://'))
     );
+    const panelHardened = Boolean(settingsSnapshot?.protected || panelHttps);
     const checks = [
-      { ok: !!parsedUrl, missing: '配置 HTTPS 域名' },
-      { ok: !!cfg.admin_set, missing: '设置管理口令' },
-      { ok: cfg.configured && cfg.core?.SIGNUPS_ALLOWED === 'false', missing: '关闭公开注册' },
-      { ok: backupActive, missing: '启动自动备份' },
-      { ok: panelHardened, missing: '配置面板 HTTPS' },
+      {
+        id: 'https',
+        ok: !!parsedUrl,
+        title: 'HTTPS 密码库域名',
+        detail: parsedUrl ? parsedUrl.href : '尚未配置有效的 https:// 域名',
+        missing: '配置 HTTPS 域名',
+        href: '#vault',
+        groupForm: 'core-form',
+      },
+      {
+        id: 'admin',
+        ok: !!cfg.admin_set,
+        title: '管理后台口令保护',
+        detail: cfg.admin_set ? '已启用离线 Argon2id 哈希保护 /admin' : '尚未设置 /admin 管理口令',
+        missing: '设置管理口令',
+        href: '#vault',
+        groupForm: 'token-form',
+      },
+      {
+        id: 'signup',
+        ok: cfg.configured && cfg.core?.SIGNUPS_ALLOWED === 'false',
+        title: '关闭公开注册',
+        detail: !cfg.configured ? '请先保存基本配置' : cfg.core?.SIGNUPS_ALLOWED === 'false' ? '仅允许受邀或已有账号访问' : '当前允许任意访客注册账号',
+        missing: '关闭公开注册',
+        href: '#vault',
+        groupForm: 'permissions-form',
+      },
+      {
+        id: 'backup',
+        ok: backupActive,
+        title: '自动备份服务运行',
+        detail: backupActive
+          ? '计划 ' + (cfg.backup?.CRON || '已启用') + ' 正常运行'
+          : cfg.backup_configured
+          ? '备份计划已保存，服务尚未运行'
+          : '尚未配置自动备份计划',
+        missing: '启动自动备份',
+        href: '#backup',
+        groupForm: '',
+      },
+      {
+        id: 'panel',
+        ok: panelHardened,
+        title: '管理面板访问加固',
+        detail: settingsSnapshot?.protected
+          ? '已配置面板入口并限制公网直连端口'
+          : panelHttps
+          ? '已配置 HTTPS 面板访问域名'
+          : '建议配置 HTTPS 域名或限制公网端口直连',
+        missing: '配置面板 HTTPS',
+        href: '#proxy',
+        groupForm: '',
+      },
     ];
     const passed = checks.filter(item => item.ok).length;
     const total = checks.length;
@@ -1517,8 +1590,57 @@ function syncOverviewAppleVisuals() {
     ringLabel.textContent = passed === total ? '全部就绪' : passed >= 4 ? '防护良好' : passed >= 2 ? '建议加固' : '待完善';
     const firstMissing = checks.find(item => !item.ok);
     ringHint.textContent = firstMissing ? '下一步：' + firstMissing.missing : '5 项安全基线已全部达成';
+
+    const checklistBadge = $('overview-checklist-badge');
+    if (checklistBadge) {
+      checklistBadge.textContent = passed + ' / ' + total + ' 通过';
+      checklistBadge.className = 'badge' + (passed === total ? ' success' : '');
+    }
+    const checklistSummary = $('overview-checklist-summary');
+    if (checklistSummary) {
+      checklistSummary.textContent =
+        passed === total ? '全部安全基线已就绪，点击任意项可复核配置。' : '还有 ' + (total - passed) + ' 项建议完善，点击可直接跳转设置。';
+    }
+    const listBox = $('overview-security-list');
+    const nextKey = JSON.stringify(checks.map(c => [c.id, c.ok, c.detail]));
+    if (listBox && nextKey !== lastSecurityChecklistKey) {
+      lastSecurityChecklistKey = nextKey;
+      const frag = document.createDocumentFragment();
+      for (const item of checks) {
+        const row = document.createElement('a');
+        row.className = 'insight-row';
+        row.href = item.href;
+        if (item.groupForm) {
+          row.addEventListener('click', () => {
+            const targetForm = $(item.groupForm);
+            if (targetForm) setTimeout(() => revealGroup(targetForm), 0);
+          });
+        }
+        const icon = document.createElement('span');
+        icon.className = 'insight-check ' + (item.ok ? 'is-ok' : 'is-todo');
+        icon.append(createCheckIconSvg(item.ok));
+        const copy = document.createElement('span');
+        copy.className = 'insight-row-copy';
+        const strong = document.createElement('strong');
+        strong.textContent = item.title;
+        const small = document.createElement('small');
+        small.textContent = item.detail;
+        copy.append(strong, small);
+        const status = document.createElement('span');
+        status.className = 'insight-row-status ' + (item.ok ? 'is-ok' : 'is-todo');
+        status.textContent = item.ok ? '已就绪' : '去配置';
+        const arrow = document.createElement('span');
+        arrow.className = 'insight-row-arrow';
+        arrow.setAttribute('aria-hidden', 'true');
+        arrow.textContent = '→';
+        row.append(icon, copy, status, arrow);
+        frag.append(row);
+      }
+      listBox.replaceChildren(frag);
+    }
   }
 
+  // Real local archive breakdown + format legend
   const files = Array.isArray(cfg?.files) ? cfg.files : [];
   let zipBytes = 0;
   let sevenZBytes = 0;
@@ -1529,16 +1651,151 @@ function syncOverviewAppleVisuals() {
     else if (/\.zip$/i.test(file?.name || '')) zipBytes += size;
     else otherBytes += size;
   }
-  const totalBytes = zipBytes + sevenZBytes + otherBytes;
+  const primaryBytes = zipBytes + otherBytes;
+  const totalBytes = primaryBytes + sevenZBytes;
   if ($('overview-archive-count')) $('overview-archive-count').textContent = files.length + ' 份';
   if ($('overview-archive-size')) $('overview-archive-size').textContent = formatSize(totalBytes);
   if ($('overview-archive-zip')) {
-    const pct = totalBytes > 0 ? ((zipBytes + otherBytes) / totalBytes) * 100 : 0;
+    const pct = totalBytes > 0 ? (primaryBytes / totalBytes) * 100 : 0;
     $('overview-archive-zip').style.width = pct.toFixed(1) + '%';
   }
   if ($('overview-archive-7z')) {
     const pct = totalBytes > 0 ? (sevenZBytes / totalBytes) * 100 : 0;
     $('overview-archive-7z').style.width = pct.toFixed(1) + '%';
+  }
+  const legendBox = $('overview-archive-legend');
+  if (legendBox) {
+    const legendKey = primaryBytes + ':' + sevenZBytes + ':' + otherBytes;
+    if (legendKey !== lastArchiveLegendKey) {
+      lastArchiveLegendKey = legendKey;
+      const frag = document.createDocumentFragment();
+      if (totalBytes > 0) {
+        if (primaryBytes > 0) {
+          const item = document.createElement('span');
+          item.className = 'archive-legend-item';
+          const dot = document.createElement('i');
+          dot.className = 'archive-legend-dot dot-primary';
+          const label = zipBytes > 0 && otherBytes > 0 ? 'ZIP/其他' : zipBytes > 0 ? 'ZIP' : '其他';
+          item.append(dot, document.createTextNode(label + ' ' + formatSize(primaryBytes)));
+          frag.append(item);
+        }
+        if (sevenZBytes > 0) {
+          const item = document.createElement('span');
+          item.className = 'archive-legend-item';
+          const dot = document.createElement('i');
+          dot.className = 'archive-legend-dot dot-green';
+          item.append(dot, document.createTextNode('7Z ' + formatSize(sevenZBytes)));
+          frag.append(item);
+        }
+      }
+      legendBox.replaceChildren(frag);
+    }
+  }
+
+  // Quick-action status pills (real state cues on wide horizontal cards)
+  const targets = Array.isArray(cfg?.extras?.targets) ? cfg.extras.targets : [];
+  const remotes = Array.isArray(cfg?.extras?.remotes) ? cfg.extras.remotes : [];
+  const enabledTargets = targets.filter(t => t.enabled !== false);
+  setActionMetaPill(
+    'action-badge-deploy',
+    !cfg ? '' : corePending ? '待应用' : active ? '已同步' : cfg.configured ? '待启动' : '未配置',
+    corePending ? 'is-warn' : active ? 'is-good' : ''
+  );
+  setActionMetaPill(
+    'action-badge-backup',
+    !cfg ? '' : backupPending ? '待应用' : enabledTargets.length ? enabledTargets.length + ' 个目标' : '无目标',
+    backupPending ? 'is-warn' : backupActive && enabledTargets.length ? 'is-good' : ''
+  );
+  setActionMetaPill('action-badge-upgrade', core ? 'Docker' : '', '');
+  setActionMetaPill('action-badge-stop', !environment || stateUnknown ? '' : active ? '运行中' : core ? '已暂停' : '', active ? 'is-good' : '');
+
+  // Overview backup targets & latest task card
+  const targetsSummary = $('overview-targets-summary');
+  const targetsBox = $('overview-targets-list');
+  if (cfg && targetsSummary && targetsBox) {
+    targetsSummary.textContent = targets.length
+      ? '共 ' + targets.length + ' 个目标，已启用 ' + enabledTargets.length + ' 个'
+      : cfg.backup_configured
+      ? '尚未添加备份投递目标'
+      : '保存备份计划后可添加本机或云盘目标';
+    const shown = targets.slice(0, 4).map(target => {
+      const remote = remotes.find(r => r.name === target.name);
+      const rawType = remote?.type || (target.name === 'local' ? 'local' : '');
+      return {
+        name: target.name || '未命名目标',
+        typeLabel: REMOTE_TYPE_LABELS[rawType] || (rawType ? rawType.toUpperCase() : '远程存储'),
+        dir: target.directory || target.path || '根目录',
+        enabled: target.enabled !== false,
+      };
+    });
+    const tKey = JSON.stringify([cfg.backup_configured, targets.length, shown]);
+    if (tKey !== lastOverviewTargetsKey) {
+      lastOverviewTargetsKey = tKey;
+      const frag = document.createDocumentFragment();
+      if (!shown.length) {
+        const empty = document.createElement('div');
+        empty.className = 'insight-empty';
+        const msg = document.createElement('span');
+        msg.textContent = cfg.backup_configured
+          ? '还没有配置备份目标，可前往添加本机目录或 R2 / WebDAV / 网盘。'
+          : '完成备份计划配置后，自动与手动备份会同时投递至已启用目标。';
+        const cta = document.createElement('a');
+        cta.className = 'secondary compact';
+        cta.href = cfg.backup_configured ? '#targets' : '#backup';
+        cta.textContent = cfg.backup_configured ? '前往添加目标 →' : '配置备份计划 →';
+        empty.append(msg, cta);
+        frag.append(empty);
+      } else {
+        for (const item of shown) {
+          const row = document.createElement('a');
+          row.className = 'insight-row';
+          row.href = '#targets';
+          const icon = document.createElement('span');
+          icon.className = 'insight-check ' + (item.enabled ? 'is-ok' : '');
+          icon.append(createCheckIconSvg(item.enabled));
+          const copy = document.createElement('span');
+          copy.className = 'insight-row-copy';
+          const strong = document.createElement('strong');
+          strong.textContent = item.name;
+          const small = document.createElement('small');
+          small.textContent = item.typeLabel + ' · ' + item.dir;
+          copy.append(strong, small);
+          const status = document.createElement('span');
+          status.className = 'insight-row-status ' + (item.enabled ? 'is-ok' : '');
+          status.textContent = item.enabled ? '已启用' : '已停用';
+          row.append(icon, copy, status);
+          frag.append(row);
+        }
+        if (targets.length > shown.length) {
+          const more = document.createElement('a');
+          more.className = 'insight-row';
+          more.href = '#targets';
+          const copy = document.createElement('span');
+          copy.className = 'insight-row-copy';
+          const small = document.createElement('small');
+          small.textContent = '还有 ' + (targets.length - shown.length) + ' 个备份目标，点击查看全部';
+          copy.append(small);
+          const arrow = document.createElement('span');
+          arrow.className = 'insight-row-arrow';
+          arrow.textContent = '→';
+          more.append(copy, arrow);
+          frag.append(more);
+        }
+      }
+      targetsBox.replaceChildren(frag);
+    }
+  }
+
+  const taskTitleEl = $('overview-last-task-title');
+  const taskBadgeEl = $('overview-last-task-badge');
+  if (taskTitleEl && taskBadgeEl) {
+    const state = presentationJob?.state || 'idle';
+    const hasTask = !!presentationJob?.id || (state && state !== 'idle');
+    taskTitleEl.textContent = hasTask && presentationJob?.title ? presentationJob.title : '当前无后台任务记录';
+    taskBadgeEl.className =
+      'badge' + (state === 'success' ? ' success' : state === 'failed' ? ' failed' : state === 'running' ? ' running' : '');
+    taskBadgeEl.textContent =
+      state === 'running' ? '执行中' : state === 'success' ? '已完成' : state === 'failed' ? '失败' : '空闲';
   }
 }
 
