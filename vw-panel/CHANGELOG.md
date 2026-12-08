@@ -1,5 +1,9 @@
 # 更新日志
 
+## 0.8.3
+
+- 修复模态弹窗（如「新增存储 → 存储类型」）内液态玻璃下拉菜单打不开/被裁剪的问题：将 `#glass-select-menu` 升级为原生 Top Layer `popover="manual"`（挂载在当前 `<dialog>` 内避免 `showModal()` 惰性化，同时突破弹窗 `overflow: auto` 裁剪与 `backdrop-filter` 偏移），改用容器内部 `scrollTop` 替代 `scrollIntoView()` 避免误触外层 `scroll` 关闭菜单，并在远程存储列表异步加载完成时自动刷新已展开的菜单；不支持 Popover API 的旧浏览器在弹窗内自动回退原生 `<select>`。
+
 ## 0.8.2
 
 - **修复全站“有尚未保存的修改”脏状态误报**：将所有配置表单与环境变量编辑器改为基于已保存基线快照的实时比对（含开关折叠联动区 `#push-form` / `#notifications-form` / `#backup-form`）；任意开关、下拉框、输入框或环境变量修改后再恢复原值时，立即清除“有尚未保存的修改”横幅与分组变更徽标。

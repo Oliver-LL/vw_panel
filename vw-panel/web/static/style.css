@@ -3168,11 +3168,14 @@ input[type="checkbox"]:not([role="switch"]) {
 /* Global Apple Liquid Glass Select Popover */
 .glass-select-menu {
   position: fixed;
+  inset: auto;
+  margin: 0;
   z-index: 1200;
   padding: 5px;
   border-radius: 14px;
   background: var(--surface-elevated);
   border: 1px solid var(--line);
+  color: var(--ink);
   box-shadow: var(--shadow-lg);
   backdrop-filter: blur(36px) saturate(190%);
   -webkit-backdrop-filter: blur(36px) saturate(190%);
@@ -3180,6 +3183,10 @@ input[type="checkbox"]:not([role="switch"]) {
   overscroll-behavior: contain;
   outline: none;
   animation: glassMenuIn 0.14s var(--ease-apple);
+}
+
+.glass-select-menu::backdrop {
+  display: none;
 }
 
 .glass-select-menu.is-above {

@@ -305,6 +305,8 @@ let glassSelectActiveIdx = -1;
 let glassSelectTypeBuf = '';
 let glassSelectTypeTimer = 0;
 
+const supportsPopoverApi = typeof HTMLElement !== 'undefined' && typeof HTMLElement.prototype.showPopover === 'function';
+
 function ensureGlassSelectMenu() {
   if (glassSelectMenu) return glassSelectMenu;
   const menu = document.createElement('div');
@@ -312,6 +314,7 @@ function ensureGlassSelectMenu() {
   menu.className = 'glass-select-menu';
   menu.setAttribute('role', 'listbox');
   menu.tabIndex = -1;
+  if (supportsPopoverApi) menu.setAttribute('popover', 'manual');
   menu.hidden = true;
   document.body.append(menu);
   glassSelectMenu = menu;
@@ -319,13 +322,17 @@ function ensureGlassSelectMenu() {
 }
 
 function isGlassSelectEligible(node) {
-  return (
-    node instanceof HTMLSelectElement &&
-    !node.multiple &&
-    !(node.size > 1) &&
-    !node.disabled &&
-    node.options.length > 0
-  );
+  if (
+    !(node instanceof HTMLSelectElement) ||
+    node.multiple ||
+    node.size > 1 ||
+    node.disabled ||
+    node.options.length === 0
+  ) {
+    return false;
+  }
+  if (!supportsPopoverApi && node.closest('dialog[open]')) return false;
+  return true;
 }
 
 function setGlassSelectHighlight(index, scroll = true) {
@@ -337,8 +344,15 @@ function setGlassSelectHighlight(index, scroll = true) {
     btn.classList.toggle('is-active', i === index);
   });
   glassSelectActiveIdx = index;
-  if (scroll && index >= 0 && glassSelectItems[index]) {
-    glassSelectItems[index].scrollIntoView({ block: 'nearest' });
+  if (scroll && index >= 0 && glassSelectItems[index] && glassSelectMenu) {
+    const item = glassSelectItems[index];
+    const itemTop = item.offsetTop;
+    const itemBottom = itemTop + item.offsetHeight;
+    if (itemTop < glassSelectMenu.scrollTop) {
+      glassSelectMenu.scrollTop = Math.max(0, itemTop - 5);
+    } else if (itemBottom > glassSelectMenu.scrollTop + glassSelectMenu.clientHeight) {
+      glassSelectMenu.scrollTop = itemBottom - glassSelectMenu.clientHeight + 5;
+    }
   }
 }
 
@@ -369,6 +383,11 @@ function closeGlassSelect({ restoreFocus = false } = {}) {
     }
   }
   if (glassSelectMenu) {
+    if (supportsPopoverApi) {
+      try {
+        if (glassSelectMenu.matches(':popover-open')) glassSelectMenu.hidePopover();
+      } catch {}
+    }
     glassSelectMenu.hidden = true;
     glassSelectMenu.replaceChildren();
     if (glassSelectMenu.parentElement !== document.body) {
@@ -391,22 +410,39 @@ function commitGlassSelectOption(optionValue) {
 
 function positionGlassSelectMenu(select, menu) {
   const host = select.closest('dialog[open]') || document.body;
-  if (menu.parentElement !== host) host.append(menu);
+  if (menu.parentElement !== host) {
+    if (supportsPopoverApi) {
+      try {
+        if (menu.matches(':popover-open')) menu.hidePopover();
+      } catch {}
+    }
+    host.append(menu);
+  }
+  menu.hidden = false;
+  let inTopLayer = false;
+  if (supportsPopoverApi) {
+    try {
+      if (!menu.matches(':popover-open')) menu.showPopover();
+      inTopLayer = menu.matches(':popover-open');
+    } catch {
+      inTopLayer = false;
+    }
+  }
   const rect = select.getBoundingClientRect();
-  const origin = getFixedContainingOrigin(host);
+  const origin = inTopLayer ? { left: 0, top: 0 } : getFixedContainingOrigin(host);
   const minWidth = Math.min(Math.max(Math.round(rect.width), 176), Math.max(176, innerWidth - 16));
-  const maxWidth = Math.min(Math.max(minWidth, 420), Math.max(176, innerWidth - 16));
+  const maxWidth = Math.min(Math.max(minWidth, 440), Math.max(176, innerWidth - 16));
   menu.style.minWidth = minWidth + 'px';
   menu.style.maxWidth = maxWidth + 'px';
   menu.style.width = 'max-content';
   const width = Math.min(maxWidth, Math.max(minWidth, Math.ceil(menu.getBoundingClientRect().width)));
   menu.style.width = width + 'px';
   menu.style.maxHeight = '';
-  const measuredHeight = Math.min(menu.scrollHeight + 2, 320);
+  const measuredHeight = Math.min(menu.scrollHeight + 2, 340);
   const spaceBelow = innerHeight - rect.bottom - 14;
   const spaceAbove = rect.top - 14;
   const openAbove = spaceBelow < Math.min(measuredHeight, 180) && spaceAbove > spaceBelow;
-  const maxHeight = Math.max(96, Math.min(320, openAbove ? spaceAbove : spaceBelow));
+  const maxHeight = Math.max(96, Math.min(340, openAbove ? spaceAbove : spaceBelow));
   menu.style.maxHeight = maxHeight + 'px';
   const actualHeight = Math.min(menu.scrollHeight + 2, maxHeight);
   const left = Math.max(8, Math.min(rect.left, innerWidth - width - 8));
@@ -489,7 +525,6 @@ function openGlassSelect(select) {
   }
   if (!buttons.length) return;
   menu.replaceChildren(frag);
-  menu.hidden = false;
   activeGlassSelect = select;
   glassSelectItems = buttons;
   select.dataset.glassOpen = 'true';
@@ -497,6 +532,12 @@ function openGlassSelect(select) {
   positionGlassSelectMenu(select, menu);
   const firstEnabled = selectedIdx >= 0 ? selectedIdx : buttons.findIndex(b => !b.disabled);
   setGlassSelectHighlight(firstEnabled, true);
+}
+
+function refreshOpenGlassSelect(select) {
+  if (!select || activeGlassSelect !== select) return;
+  closeGlassSelect();
+  openGlassSelect(select);
 }
 
 function initGlassSelectPopovers() {
@@ -593,6 +634,7 @@ function initGlassSelectPopovers() {
     { capture: true, passive: true }
   );
   addEventListener('hashchange', () => closeGlassSelect());
+  document.addEventListener('close', () => closeGlassSelect(), true);
 }
 
 function initSpecularGlassGlare() {
@@ -4308,6 +4350,7 @@ async function loadStorageTypes(force = false) {
     storageProviders = result.providers || [];
     storageTypesReady = true;
     renderStorageTypes();
+    refreshOpenGlassSelect($('storage-type'));
     $('storage-type-status').hidden = true;
   } catch (error) {
     if (isSessionTransition(error)) return;
