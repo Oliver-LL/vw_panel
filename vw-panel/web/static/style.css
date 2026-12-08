@@ -1600,6 +1600,12 @@ body.version-popover-open .aside-bottom {
   padding-right: 11px;
 }
 
+.theme-switch-btn[aria-expanded="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  outline: none;
+}
+
 .theme-switch-prefix {
   color: var(--subtle);
   font-weight: 500;
@@ -1616,6 +1622,148 @@ body.version-popover-open .aside-bottom {
   height: 12px;
   color: var(--subtle);
   margin-left: 1px;
+  transition: transform 0.18s var(--ease-apple), color 0.15s ease;
+}
+
+.theme-switch-btn[aria-expanded="true"] .theme-switch-swap {
+  transform: rotate(180deg);
+  color: var(--accent-hover);
+}
+
+/* Topbar Theme Picker Popover */
+.theme-quick-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 1200;
+  width: 248px;
+  padding: 6px;
+  border-radius: 15px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(36px) saturate(190%);
+  -webkit-backdrop-filter: blur(36px) saturate(190%);
+  outline: none;
+  animation: glassMenuIn 0.14s var(--ease-apple);
+}
+
+.theme-quick-menu::backdrop {
+  display: none;
+}
+
+.theme-quick-heading {
+  padding: 6px 10px 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: var(--subtle);
+  user-select: none;
+}
+
+.theme-quick-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.theme-quick-item + .theme-quick-item {
+  margin-top: 2px;
+}
+
+.theme-quick-item:hover,
+.theme-quick-item.is-active {
+  background: var(--surface-hover);
+}
+
+.theme-quick-item[aria-checked="true"] {
+  background: var(--accent-soft);
+}
+
+.theme-quick-item[aria-checked="true"]:hover,
+.theme-quick-item[aria-checked="true"].is-active {
+  background: var(--accent-soft);
+}
+
+.theme-quick-swatch {
+  position: relative;
+  flex: none;
+  width: 30px;
+  height: 22px;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.theme-quick-swatch.swatch-pro-dark {
+  background:
+    radial-gradient(circle at 26% 24%, rgba(10, 132, 255, 0.72), transparent 58%),
+    radial-gradient(circle at 84% 78%, rgba(94, 92, 230, 0.58), transparent 58%),
+    #06070a;
+}
+
+.theme-quick-swatch.swatch-icloud-light {
+  background:
+    radial-gradient(circle at 24% 22%, rgba(0, 113, 227, 0.36), transparent 60%),
+    radial-gradient(circle at 86% 78%, rgba(52, 199, 89, 0.24), transparent 58%),
+    linear-gradient(150deg, #ffffff 0%, #e7edf5 100%);
+  border-color: rgba(15, 23, 42, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.theme-quick-swatch.swatch-titanium {
+  background:
+    linear-gradient(135deg, #2d3038 0%, #17181c 52%, #24262c 100%);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.theme-quick-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.theme-quick-copy strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.theme-quick-copy small {
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--muted);
+}
+
+.theme-quick-item[aria-checked="true"] .theme-quick-copy strong {
+  color: var(--accent-hover);
+}
+
+.theme-quick-check {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--accent-hover);
+  opacity: 0;
+  transform: scale(0.8);
+  transition: opacity 0.12s ease, transform 0.14s var(--ease-apple);
+}
+
+.theme-quick-item[aria-checked="true"] .theme-quick-check {
+  opacity: 1;
+  transform: scale(1);
 }
 
 .topbar-left,
@@ -3080,6 +3228,7 @@ a.insight-row:hover {
   flex-direction: column;
   gap: 7px;
   font-size: 12.5px;
+  min-width: 0;
 }
 
 .field > span {
@@ -3179,10 +3328,19 @@ input[type="checkbox"]:not([role="switch"]) {
   box-shadow: var(--shadow-lg);
   backdrop-filter: blur(36px) saturate(190%);
   -webkit-backdrop-filter: blur(36px) saturate(190%);
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.20) transparent;
   outline: none;
   animation: glassMenuIn 0.14s var(--ease-apple);
+}
+
+html[data-theme="icloud-light"] .glass-select-menu,
+html[data-theme="icloud-light"] .workspace-dialog,
+html[data-theme="icloud-light"] .action-dialog {
+  scrollbar-color: rgba(15, 23, 42, 0.18) transparent;
 }
 
 .glass-select-menu::backdrop {
@@ -3311,6 +3469,8 @@ summary:focus-visible {
   position: relative;
   display: flex;
   align-items: center;
+  width: 100%;
+  min-width: 0;
 }
 
 .password-wrap input {
@@ -4065,7 +4225,7 @@ summary:focus-visible {
 
 .storage-editor-fields {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 18px;
   margin-bottom: 16px;
 }
@@ -5099,7 +5259,10 @@ pre {
   border-radius: var(--radius-lg);
   width: min(460px, calc(100vw - 32px));
   max-height: calc(100dvh - 40px);
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
   color: var(--ink);
   background: var(--surface-elevated);
   backdrop-filter: blur(36px) saturate(180%);
@@ -5213,7 +5376,10 @@ pre {
   -webkit-backdrop-filter: blur(36px) saturate(180%);
   color: var(--ink);
   box-shadow: var(--shadow-lg);
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
 }
 
 .domain-dialog {

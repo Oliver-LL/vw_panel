@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.8.4
+
+- 升级顶栏右上角「材质」快捷切换为液态玻璃下拉选择菜单（`#theme-quick-menu`）：点击展开全部 3 套外观材质（`Pro Dark · 钛金属液态玻璃` / `iCloud · 冰川浅色液态玻璃` / `Mac Studio · 阳极氧化铝`），附迷你材质色板预览与当前勾选态，支持一步直达切换（不再盲点轮换或闪过浅色主题）及完整键盘导航（`↑`/`↓`/`Home`/`End`/`Enter`/`Esc`）。
+- 修复「新增存储」等模态弹窗在聚焦 `Bucket` / `Secret Access Key` 时底部出现横向滚动条的问题：将 `.workspace-dialog` 与 `.action-dialog` 改为 `overflow-x: hidden; overflow-y: auto` 并统一细条半透明滚动条样式（同步美化 `.glass-select-menu` 滚动条），为 `.field` / `.password-wrap` 补齐 `min-width: 0`，将 `.storage-editor-fields` 改为 `repeat(2, minmax(0, 1fr))`，并为存储预设中的非密码输入框补齐 `autocomplete="off"` 与 `spellcheck="false"` 避免密码管理器误识别浮层撑开容器。
+- 修复「新增存储」仅切换存储类型（如选了 `Cloudflare R2` 但未输入任何内容）关闭后，再次点击「新增存储」误弹“放弃当前修改？”的问题：新建状态下切换类型时以新类型的默认空字段（名称为空）刷新干净基线；若用户已输入名称或修改任意字段，仍正常弹出防丢失确认，还原后立即解除。
+
 ## 0.8.3
 
 - 修复模态弹窗（如「新增存储 → 存储类型」）内液态玻璃下拉菜单打不开/被裁剪的问题：将 `#glass-select-menu` 升级为原生 Top Layer `popover="manual"`（挂载在当前 `<dialog>` 内避免 `showModal()` 惰性化，同时突破弹窗 `overflow: auto` 裁剪与 `backdrop-filter` 偏移），改用容器内部 `scrollTop` 替代 `scrollIntoView()` 避免误触外层 `scroll` 关闭菜单，并在远程存储列表异步加载完成时自动刷新已展开的菜单；不支持 Popover API 的旧浏览器在弹窗内自动回退原生 `<select>`。

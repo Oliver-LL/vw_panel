@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>VW PANEL · 管理中心</title>
-  <link rel="stylesheet" href="/style.css?v=0.8.3">
-  <script src="/app.js?v=0.8.3" defer></script>
+  <link rel="stylesheet" href="/style.css?v=0.8.4">
+  <script src="/app.js?v=0.8.4" defer></script>
 </head>
 <body>
   <div class="ambient-mesh" aria-hidden="true"><i class="mesh-a"></i><i class="mesh-b"></i><i class="mesh-c"></i></div>
@@ -155,7 +155,7 @@
             <summary id="check-updates" class="version update-version" aria-label="查看版本和更新" aria-haspopup="dialog" aria-controls="panel-update">
               <span class="version-label">版本与更新</span>
               <span class="version-right">
-                <span class="version-pill"><i id="update-dot" hidden></i><span class="version-v" aria-hidden="true">v</span><b id="panel-version">0.8.3</b></span>
+                <span class="version-pill"><i id="update-dot" hidden></i><span class="version-v" aria-hidden="true">v</span><b id="panel-version">0.8.4</b></span>
                 <svg class="version-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
               </span>
             </summary>
@@ -165,7 +165,7 @@
                 <button id="refresh-updates" type="button" aria-label="重新检查更新" title="重新检查更新"><svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-15.5-6.3L3 8m0-5v5h5M3 12a9 9 0 0 0 15.5 6.3L21 16m0 5v-5h-5"/></svg></button>
               </header>
               <div class="version-popover-release">
-                <strong id="popover-current">v0.8.3</strong>
+                <strong id="popover-current">v0.8.4</strong>
                 <p>最新版本：<span id="popover-latest">检查中…</span></p>
               </div>
               <div class="version-popover-status" role="status">
@@ -194,11 +194,11 @@
         </div>
         <div class="topbar-right">
           <a id="topbar-task-pill" class="task-pill" href="#tasks" hidden><i class="mini-spinner" aria-hidden="true"></i><span id="topbar-task-label">后台任务执行中</span></a>
-          <button id="theme-quick-toggle" class="secondary compact desktop-only theme-switch-btn" type="button" aria-label="切换外观材质" title="在 Pro Dark、iCloud 浅色与阳极氧化铝材质间切换">
+          <button id="theme-quick-toggle" class="secondary compact desktop-only theme-switch-btn" type="button" aria-label="选择外观材质" aria-haspopup="menu" aria-expanded="false" aria-controls="theme-quick-menu" title="选择外观材质">
             <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 8l6-3M12 13l8-4M12 18l6-3"/></svg>
             <span class="theme-switch-prefix">材质</span>
             <span id="theme-quick-label">钛金属玻璃</span>
-            <svg class="btn-svg theme-switch-swap" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 15 5 5 5-5M7 9l5-5 5 5"/></svg>
+            <svg class="btn-svg theme-switch-swap" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </button>
           <button id="refresh" class="secondary compact" type="button" aria-label="刷新状态">
             <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-15.5-6.3L3 8m0-5v5h5M3 12a9 9 0 0 0 15.5 6.3L21 16m0 5v-5h-5"/></svg>
@@ -1695,7 +1695,7 @@
 
         <footer>
           <span>VW PANEL · Vaultwarden 管理中心</span>
-          <span>为你的私人密码库而造 · v0.8.3</span>
+          <span>为你的私人密码库而造 · v0.8.4</span>
         </footer>
       </main>
     </div>

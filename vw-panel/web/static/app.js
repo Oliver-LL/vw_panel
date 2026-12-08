@@ -10,9 +10,9 @@ const $ = id => document.getElementById(id);
 const THEME_STORAGE_KEY = 'vw-panel-theme';
 const THEME_ORDER = ['pro-dark', 'icloud-light', 'titanium'];
 const PANEL_THEMES = {
-  'pro-dark': { short: '钛金属玻璃', full: 'Pro Dark · 钛金属液态玻璃', scheme: 'dark' },
-  'icloud-light': { short: 'iCloud 浅色', full: 'iCloud · 冰川浅色液态玻璃', scheme: 'light' },
-  titanium: { short: '阳极氧化铝', full: 'Mac Studio · 阳极氧化铝', scheme: 'dark' },
+  'pro-dark': { short: '钛金属玻璃', title: 'Pro Dark', subtitle: '钛金属液态玻璃', full: 'Pro Dark · 钛金属液态玻璃', scheme: 'dark' },
+  'icloud-light': { short: 'iCloud 浅色', title: 'iCloud', subtitle: '冰川浅色液态玻璃', full: 'iCloud · 冰川浅色液态玻璃', scheme: 'light' },
+  titanium: { short: '阳极氧化铝', title: 'Mac Studio', subtitle: '阳极氧化铝', full: 'Mac Studio · 阳极氧化铝', scheme: 'dark' },
 };
 const OVERVIEW_PROXY_LABELS = {
   caddy: 'Caddy',
@@ -272,15 +272,143 @@ function applyPanelTheme(theme, { persist = true, notify = false } = {}) {
   if (activeBadge) activeBadge.textContent = '当前：' + meta.short;
   const quickBtn = $('theme-quick-toggle');
   if (quickBtn) {
-    const nextIdx = (THEME_ORDER.indexOf(next) + 1) % THEME_ORDER.length;
-    const nextName = PANEL_THEMES[THEME_ORDER[nextIdx]].short;
-    const tip = '当前材质：' + meta.short + '，点击切换为 ' + nextName;
+    const tip = '当前材质：' + meta.full + '（点击选择外观材质）';
     quickBtn.title = tip;
     quickBtn.setAttribute('aria-label', tip);
   }
   if (notify && authPhase === 'authenticated') {
     notice('已切换外观材质：' + meta.full, false, { kind: 'info' });
   }
+}
+
+let themeQuickMenu = null;
+let themeQuickItems = [];
+let themeQuickActiveIdx = -1;
+
+function isThemeQuickMenuOpen() {
+  return Boolean(themeQuickMenu && !themeQuickMenu.hidden);
+}
+
+function setThemeQuickHighlight(index) {
+  if (!themeQuickItems.length) {
+    themeQuickActiveIdx = -1;
+    return;
+  }
+  themeQuickActiveIdx = (index + themeQuickItems.length) % themeQuickItems.length;
+  themeQuickItems.forEach((btn, i) => {
+    btn.classList.toggle('is-active', i === themeQuickActiveIdx);
+  });
+}
+
+function ensureThemeQuickMenu() {
+  if (themeQuickMenu) return themeQuickMenu;
+  const menu = document.createElement('div');
+  menu.id = 'theme-quick-menu';
+  menu.className = 'theme-quick-menu';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', '选择外观材质');
+  menu.tabIndex = -1;
+  if (supportsPopoverApi) menu.setAttribute('popover', 'manual');
+  menu.hidden = true;
+
+  const heading = document.createElement('div');
+  heading.className = 'theme-quick-heading';
+  heading.textContent = '外观与材质';
+  menu.append(heading);
+
+  themeQuickItems = THEME_ORDER.map((id, idx) => {
+    const meta = PANEL_THEMES[id];
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'theme-quick-item';
+    btn.setAttribute('role', 'menuitemradio');
+    btn.setAttribute('aria-checked', 'false');
+    btn.dataset.themeChoice = id;
+
+    const swatch = document.createElement('span');
+    swatch.className = 'theme-quick-swatch swatch-' + id;
+    swatch.setAttribute('aria-hidden', 'true');
+
+    const copy = document.createElement('span');
+    copy.className = 'theme-quick-copy';
+    const title = document.createElement('strong');
+    title.textContent = meta.title;
+    const subtitle = document.createElement('small');
+    subtitle.textContent = meta.subtitle;
+    copy.append(title, subtitle);
+
+    const check = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    check.setAttribute('class', 'theme-quick-check');
+    check.setAttribute('viewBox', '0 0 24 24');
+    check.setAttribute('fill', 'none');
+    check.setAttribute('stroke', 'currentColor');
+    check.setAttribute('stroke-width', '2.6');
+    check.setAttribute('stroke-linecap', 'round');
+    check.setAttribute('stroke-linejoin', 'round');
+    check.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'M5 12.5 10 17.5 19 7');
+    check.append(path);
+
+    btn.addEventListener('pointerenter', () => setThemeQuickHighlight(idx));
+    btn.append(swatch, copy, check);
+    menu.append(btn);
+    return btn;
+  });
+
+  document.body.append(menu);
+  themeQuickMenu = menu;
+  return menu;
+}
+
+function closeThemeQuickMenu({ restoreFocus = false } = {}) {
+  const trigger = $('theme-quick-toggle');
+  if (trigger) trigger.setAttribute('aria-expanded', 'false');
+  themeQuickActiveIdx = -1;
+  themeQuickItems.forEach(btn => btn.classList.remove('is-active'));
+  if (!themeQuickMenu) return;
+  if (supportsPopoverApi) {
+    try {
+      if (themeQuickMenu.matches(':popover-open')) themeQuickMenu.hidePopover();
+    } catch {}
+  }
+  themeQuickMenu.hidden = true;
+  if (restoreFocus && trigger && trigger.isConnected) {
+    trigger.focus({ preventScroll: true });
+  }
+}
+
+function openThemeQuickMenu() {
+  const trigger = $('theme-quick-toggle');
+  if (!trigger) return;
+  if (isThemeQuickMenuOpen()) {
+    closeThemeQuickMenu({ restoreFocus: true });
+    return;
+  }
+  closeGlassSelect();
+  const menu = ensureThemeQuickMenu();
+  const current = normalizePanelTheme(document.documentElement.dataset.theme);
+  themeQuickItems.forEach(btn => {
+    btn.setAttribute('aria-checked', String(btn.dataset.themeChoice === current));
+  });
+  menu.hidden = false;
+  if (supportsPopoverApi) {
+    try {
+      if (!menu.matches(':popover-open')) menu.showPopover();
+    } catch {}
+  }
+  const rect = trigger.getBoundingClientRect();
+  const topbarBottom = trigger.closest('.topbar')?.getBoundingClientRect().bottom || rect.bottom;
+  const menuW = menu.offsetWidth || 248;
+  const menuH = menu.offsetHeight || 176;
+  const left = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8));
+  const belowTop = Math.max(rect.bottom + 6, topbarBottom + 6);
+  const top = belowTop + menuH <= window.innerHeight - 8 ? belowTop : Math.max(8, rect.top - menuH - 6);
+  menu.style.left = Math.round(left) + 'px';
+  menu.style.top = Math.round(top) + 'px';
+  trigger.setAttribute('aria-expanded', 'true');
+  const currentIdx = Math.max(0, THEME_ORDER.indexOf(current));
+  setThemeQuickHighlight(currentIdx);
 }
 
 function getFixedContainingOrigin(host) {
@@ -544,12 +672,19 @@ function initGlassSelectPopovers() {
   document.addEventListener('mousedown', event => {
     if (event.button !== 0) return;
     if (isGlassSelectEligible(event.target)) {
+      closeThemeQuickMenu();
       event.preventDefault();
       event.target.focus({ preventScroll: true });
       openGlassSelect(event.target);
     }
   });
   document.addEventListener('pointerdown', event => {
+    if (isThemeQuickMenuOpen() && themeQuickMenu) {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target?.closest('#theme-quick-toggle') && !themeQuickMenu.contains(event.target)) {
+        closeThemeQuickMenu();
+      }
+    }
     if (!activeGlassSelect || !glassSelectMenu) return;
     if (event.target === activeGlassSelect || glassSelectMenu.contains(event.target)) return;
     closeGlassSelect();
@@ -557,6 +692,47 @@ function initGlassSelectPopovers() {
   document.addEventListener(
     'keydown',
     event => {
+      if (isThemeQuickMenuOpen()) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          closeThemeQuickMenu({ restoreFocus: true });
+          return;
+        }
+        if (event.key === 'Tab') {
+          closeThemeQuickMenu();
+          return;
+        }
+        if (event.key === 'ArrowDown') {
+          event.preventDefault();
+          setThemeQuickHighlight(themeQuickActiveIdx + 1);
+          return;
+        }
+        if (event.key === 'ArrowUp') {
+          event.preventDefault();
+          setThemeQuickHighlight(themeQuickActiveIdx - 1);
+          return;
+        }
+        if (event.key === 'Home') {
+          event.preventDefault();
+          setThemeQuickHighlight(0);
+          return;
+        }
+        if (event.key === 'End') {
+          event.preventDefault();
+          setThemeQuickHighlight(themeQuickItems.length - 1);
+          return;
+        }
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          themeQuickItems[themeQuickActiveIdx]?.click();
+          return;
+        }
+      } else if (event.target?.id === 'theme-quick-toggle' && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+        event.preventDefault();
+        openThemeQuickMenu();
+        return;
+      }
       if (activeGlassSelect) {
         if (event.key === 'Escape') {
           event.preventDefault();
@@ -623,18 +799,30 @@ function initGlassSelectPopovers() {
   );
   addEventListener('resize', () => {
     if (activeGlassSelect) closeGlassSelect();
+    if (isThemeQuickMenuOpen()) closeThemeQuickMenu();
   });
   addEventListener(
     'scroll',
     event => {
+      if (isThemeQuickMenuOpen()) closeThemeQuickMenu();
       if (!activeGlassSelect || !glassSelectMenu) return;
       if (event.target === glassSelectMenu || (event.target instanceof Node && glassSelectMenu.contains(event.target))) return;
       closeGlassSelect();
     },
     { capture: true, passive: true }
   );
-  addEventListener('hashchange', () => closeGlassSelect());
-  document.addEventListener('close', () => closeGlassSelect(), true);
+  addEventListener('hashchange', () => {
+    closeGlassSelect();
+    closeThemeQuickMenu();
+  });
+  document.addEventListener(
+    'close',
+    () => {
+      closeGlassSelect();
+      closeThemeQuickMenu();
+    },
+    true
+  );
 }
 
 function initSpecularGlassGlare() {
@@ -759,14 +947,16 @@ async function copyTextValue(value, onDone) {
 document.addEventListener('click', event => {
   const themeChoice = event.target.closest('[data-theme-choice]');
   if (themeChoice) {
-    applyPanelTheme(themeChoice.dataset.themeChoice, { persist: true, notify: true });
+    const fromQuickMenu = Boolean(themeQuickMenu && themeQuickMenu.contains(themeChoice));
+    const current = normalizePanelTheme(document.documentElement.dataset.theme);
+    const next = normalizePanelTheme(themeChoice.dataset.themeChoice);
+    applyPanelTheme(next, { persist: true, notify: current !== next });
+    if (fromQuickMenu) closeThemeQuickMenu({ restoreFocus: true });
     return;
   }
 
   if (event.target.closest('#theme-quick-toggle')) {
-    const current = normalizePanelTheme(document.documentElement.dataset.theme);
-    const next = THEME_ORDER[(THEME_ORDER.indexOf(current) + 1) % THEME_ORDER.length];
-    applyPanelTheme(next, { persist: true, notify: true });
+    openThemeQuickMenu();
     return;
   }
 
@@ -4150,6 +4340,8 @@ function renderPresetFields(presetId, values = {}) {
         wrap.append(input, eye);
         controlNode = wrap;
       } else {
+        input.autocomplete = 'off';
+        input.spellcheck = false;
         controlNode = input;
       }
     }
@@ -4171,16 +4363,18 @@ function renderPresetFields(presetId, values = {}) {
   if (toggles.children.length) box.append(toggles);
 }
 
-function storageDraftSnapshot() {
+function storageDraftSnapshot({ emptyName = false } = {}) {
   const type = $('storage-type').value;
-  const name = $('storage-profile-name').value;
+  const name = emptyName ? '' : $('storage-profile-name').value;
   const form = type.startsWith('p:') ? 'preset-form' : type.startsWith('w:') ? 'wizard-start-form' : null;
-  return JSON.stringify({ type, name, values: form ? formValues(form, { includeDisabled: true }) : {} });
+  const values = form ? formValues(form, { includeDisabled: true }) : {};
+  if (emptyName && Object.hasOwn(values, 'name')) values.name = '';
+  return JSON.stringify({ type, name, values });
 }
 
-function markStorageDraftBaseline() {
+function markStorageDraftBaseline(options = {}) {
   storageDraftGeneration++;
-  storageDraftBaseline = storageDraftSnapshot();
+  storageDraftBaseline = storageDraftSnapshot(options);
 }
 
 function hasStorageDraftChanges() {
@@ -4404,12 +4598,25 @@ $('storage-type').onchange = () => {
     syncWizardDirectory();
     showStorageMethod('wizard');
   }
+  if (!$('preset-form').elements.original_name.value) {
+    const activeFormId = value.startsWith('p:') ? 'preset-form' : 'wizard-start-form';
+    const activeForm = $(activeFormId);
+    const savedName = activeForm.elements.name.value;
+    activeForm.elements.name.value = '';
+    captureFormBaseline(activeFormId);
+    activeForm.elements.name.value = savedName;
+    if (savedName) syncFormDirty(activeFormId);
+    markStorageDraftBaseline({ emptyName: true });
+  }
 };
 
 $('storage-profile-name').oninput = () => {
   for (const id of ['preset-form', 'wizard-start-form']) {
     $(id).elements.name.value = $('storage-profile-name').value;
   }
+  const type = $('storage-type').value;
+  const activeId = type.startsWith('p:') ? 'preset-form' : type.startsWith('w:') ? 'wizard-start-form' : '';
+  if (activeId && formBaselines.has(activeId)) syncFormDirty(activeId);
 };
 
 $('storage-type-retry').onclick = () => loadStorageTypes(true);
