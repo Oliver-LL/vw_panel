@@ -1,11 +1,15 @@
 """Persist bounded, password-bound sessions across panel restarts."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import secrets
 import time
+
+
+MAX_CLOCK_SKEW = 300
 
 
 class SessionStore:
@@ -22,7 +26,7 @@ class SessionStore:
                 if not re.fullmatch(r'[a-f0-9]{64}',key):continue
                 csrf,created=item
                 if not isinstance(csrf,str) or not re.fullmatch(r'[A-Za-z0-9_-]{32,128}',csrf):continue
-                if not isinstance(created,(int,float)) or not 0<=now-created<ttl:continue
+                if isinstance(created,bool) or not isinstance(created,(int,float)) or not math.isfinite(created) or not -MAX_CLOCK_SKEW<=now-created<ttl:continue
                 self.sessions[key]=(csrf,created)
         except (OSError,ValueError,TypeError,AttributeError):self.sessions.clear()
 
@@ -59,7 +63,7 @@ class SessionStore:
         if not self.sync_credentials():raise ValueError('管理员凭据不可读取，请修复配置后重试。')
         now=time.time()
         for key,(_,created) in list(self.sessions.items()):
-            if not 0<=now-created<self.ttl:self.sessions.pop(key,None)
+            if not -MAX_CLOCK_SKEW<=now-created<self.ttl:self.sessions.pop(key,None)
         if len(self.sessions)>=self.maximum:
             self.sessions.pop(min(self.sessions,key=lambda key:self.sessions[key][1]),None)
         token,csrf=secrets.token_urlsafe(32),secrets.token_urlsafe(32)
@@ -73,7 +77,7 @@ class SessionStore:
         key=self.key(token);value=self.sessions.get(key)
         if not value:return None
         csrf,created=value
-        if not 0<=time.time()-created<self.ttl:
+        if not -MAX_CLOCK_SKEW<=time.time()-created<self.ttl:
             self.sessions.pop(key,None);self.persist();return None
         return csrf
 

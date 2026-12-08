@@ -36,7 +36,7 @@ def public_environment(manager,core,backup):
     return result
 
 def save_environment(manager,scope,data):
-    from manager import read_vars,update_vars,write_private,text
+    from manager import read_vars,update_vars,write_private,text,split_env_lines,format_env_value
     app,backup=manager.paths();file=(app/'vaultwarden.env') if scope=='core' else (backup/'backup.env')
     if not file.exists():raise ValueError('请先保存'+('基本信息。' if scope=='core' else '备份计划。'))
     specs=definitions(scope);values=data.get('values',{});remove=data.get('remove',[])
@@ -63,7 +63,6 @@ def save_environment(manager,scope,data):
     # Validate everything first; then write a single private env file and preserve other keys/comments.
     if not remove:update_vars(file,updates);return
     original=file.read_text();write_private(file.with_name(file.name+'.panel-backup'),original)
-    lines=[line for line in original.splitlines() if line.split('=',1)[0] not in set(remove)|set(updates)]
-    from manager import format_env_value
+    lines=[line for line in split_env_lines(original) if line.split('=',1)[0] not in set(remove)|set(updates)]
     for key,value in updates.items():lines.append(key+'='+format_env_value(value))
     write_private(file,'\n'.join(lines)+'\n')

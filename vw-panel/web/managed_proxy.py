@@ -13,7 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
-from proxy_environment import docker, CONTAINER_FORMAT
+from proxy_environment import docker, CONTAINER_FORMAT, published_tcp_ports
 
 KINDS = ('npm', 'nginx')
 CONTAINERS = {'npm': 'nginx-proxy-manager', 'nginx': 'nginx'}
@@ -39,16 +39,19 @@ server {
  listen 80;
  server_name %(domain)s;
  location /.well-known/acme-challenge/ { root /var/www/certbot; }
- location / { return 301 https://$host$request_uri; }
+ location / { return 301 https://%(domain)s$request_uri; }
 }
 server {
  listen 443 ssl;
+ http2 on;
  server_name %(domain)s;
  ssl_certificate /etc/letsencrypt/live/%(domain)s/fullchain.pem;
  ssl_certificate_key /etc/letsencrypt/live/%(domain)s/privkey.pem;
- client_max_body_size 128m;
+ client_max_body_size 525m;
+ resolver 127.0.0.11 valid=30s ipv6=off;
  location / {
-  proxy_pass http://vaultwarden:80;
+  set $vw_upstream http://vaultwarden:80;
+  proxy_pass $vw_upstream;
   proxy_http_version 1.1;
   proxy_set_header Host $host;
   proxy_set_header X-Real-IP $remote_addr;
@@ -94,7 +97,7 @@ def ensure_proxy_ports(kind, folder, admin_port=None):
             for line in rows.stdout.splitlines():
                 row = json.loads(line)
                 if row.get('Names') == name:continue
-                occupied.update(int(p) for p in re.findall(r':(\d+)->', row.get('Ports', '')) if int(p) in ports)
+                occupied.update(published_tcp_ports(row.get('Ports', ''), ports))
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     if occupied:raise ValueError('端口 %s 已被占用，请使用已有反代或调整管理端口。' % ' / '.join(map(str, sorted(occupied))))
@@ -104,7 +107,7 @@ class NPMAPIError(ValueError):
     """Safe stage and HTTP diagnostics; never expose upstream response bodies."""
     def __init__(self,path,method,status=None,reason='http',compat='',hint=''):
         self.status=status;self.path=path;self.compat=compat
-        stage='读取 NPM 管理邮箱' if path=='users/me' else '登录 NPM' if path=='tokens' else '读取 NPM 版本' if not path else '申请 HTTPS 证书' if path=='nginx/certificates' and method=='POST' else '读取证书列表' if path=='nginx/certificates' else '写入代理站点' if method in ('POST','PUT') else '读取代理站点'
+        stage='读取 NPM 管理邮箱' if path=='users/me' else '登录 NPM' if path=='tokens' else '读取 NPM 版本' if not path else '申请 HTTPS 证书' if path=='nginx/certificates' and method=='POST' else '读取证书列表' if path=='nginx/certificates' else '删除代理站点' if method=='DELETE' else '写入代理站点' if method in ('POST','PUT') else '读取代理站点'
         detail='（HTTP %s）'%status if status else ''
         if reason=='connect':message=stage+'失败：无法连接 NPM 管理接口，请检查容器状态和 81 端口。'
         elif reason=='timeout':message=stage+'超时，请先检查 NPM 日志及证书列表，确认是否已完成后再重试，避免重复申请。'
@@ -119,29 +122,43 @@ class NPMAPIError(ValueError):
 
 
 class ManagedProxyMixin:
-    def proxy_folder(self, memory=None):
+    def proxy_folder(self, memory=None, strict=True):
         from manager import read_vars
         memory = memory or read_vars(self.memory)
         kind = memory.get('PANEL_PROXY_KIND')
         if kind not in KINDS:return None
         folder = self.root() / kind
-        if folder.is_symlink() or self.root().is_symlink() or Path(memory.get('PANEL_PROXY_DIR', '')) != folder:
-            raise ValueError('面板反代目录不一致，已拒绝操作。')
-        owner = json.loads((folder / 'managed.json').read_text())
-        if owner != {'owner': 'vw-panel', 'kind': kind, 'root': str(self.root())}:
-            raise ValueError('没有找到有效的面板反代归属记录。')
-        return folder
+        try:
+            if folder.is_symlink() or self.root().is_symlink() or Path(memory.get('PANEL_PROXY_DIR', '')) != folder:
+                raise ValueError('面板反代目录不一致，已拒绝操作。')
+            owner = json.loads((folder / 'managed.json').read_text())
+            if owner != {'owner': 'vw-panel', 'kind': kind, 'root': str(self.root())}:
+                raise ValueError('没有找到有效的面板反代归属记录。')
+            return folder
+        except (OSError, ValueError, TypeError):
+            if strict:raise
+            return None
 
-    def proxy_settings(self):
-        folder = self.proxy_folder()
-        return json.loads((folder / 'settings.json').read_text()) if folder else {}
+    def proxy_settings(self, strict=True):
+        folder = self.proxy_folder(strict=strict)
+        if not folder:return {}
+        try:
+            data = json.loads((folder / 'settings.json').read_text())
+            if not isinstance(data, dict):
+                raise ValueError('面板反代配置格式不正确。')
+            return data
+        except (OSError, ValueError, TypeError):
+            if strict:raise
+            return {}
 
     def public_proxy(self):
-        settings = self.proxy_settings()
-        if not settings:return {}
+        folder = self.proxy_folder(strict=False)
+        if not folder:return {}
+        settings = self.proxy_settings(strict=False)
+        if not settings or settings.get('kind') not in KINDS:return {}
         result = {key: settings.get(key) for key in ('kind', 'admin_port', 'email')}
         result['managed'] = True
-        result['password_set'] = (self.proxy_folder() / 'credentials.json').exists() if settings['kind'] == 'npm' else False
+        result['password_set'] = (folder / 'credentials.json').exists() if settings.get('kind') == 'npm' else False
         return result
 
     def npm_credentials(self):
@@ -153,7 +170,8 @@ class ManagedProxyMixin:
 
     def prepare_proxy(self, kind, root, domain, network, email, data, existing=False):
         from manager import number, secret_text, read_vars
-        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email):
+        email = email.strip() if isinstance(email, str) else ''
+        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email) or email.startswith('-'):
             raise ValueError('安装 NPM 或 Nginx 时请填写有效的管理员邮箱，用于管理账号和 HTTPS 证书。')
         folder = root / kind
         if folder.is_symlink() or root.is_symlink():raise ValueError('反代安装目录不能是符号链接。')
@@ -170,17 +188,42 @@ class ManagedProxyMixin:
         if kind == 'npm':
             port = old.get('admin_port') or number(data.get('NPM_ADMIN_PORT', 8181), 'NPM 管理端口', 1024, 65535)
             settings['admin_port'] = port
-            previous = json.loads((folder / 'credentials.json').read_text()) if existing else {}
+            cred_path = folder / 'credentials.json'
+            prev_raw = cred_path.read_text() if existing and cred_path.exists() else None
+            previous = json.loads(prev_raw) if prev_raw is not None else {}
             password = data.get('NPM_ADMIN_PASSWORD', '')
             if password:
                 password = secret_text(password, 'NPM 管理密码')
-                if len(password) < 12:raise ValueError('NPM 管理密码至少 12 个字符。')
+                min_len = 8 if existing else 12
+                if len(password) < min_len:raise ValueError('NPM 管理密码至少 %d 个字符。' % min_len)
             else:password = previous.get('password') or secrets.token_urlsafe(24)
-            settings['email'] = previous.get('email') or email.lower()
-            files['credentials.json'] = json.dumps({'email': settings['email'], 'password': password})
-            service.update(image=NPM_IMAGE, ports=['80:80', '443:443', '%s:81' % port],
-                           environment={'INITIAL_ADMIN_EMAIL': settings['email'].replace('$', '$$'), 'INITIAL_ADMIN_PASSWORD': password.replace('$', '$$')},
+            raw_npm_email = data.get('NPM_ADMIN_EMAIL', '')
+            if raw_npm_email:
+                if not isinstance(raw_npm_email, str):
+                    raise ValueError('NPM 管理邮箱格式不正确。')
+                npm_email = raw_npm_email.strip().lower()
+                if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', npm_email) or npm_email.startswith('-'):
+                    raise ValueError('请输入有效的 NPM 管理邮箱。')
+            elif existing:
+                prev_email = (previous.get('email') or '').strip().lower()
+                old_email = (old.get('email') or '').strip().lower()
+                npm_email = email.lower() if (email and email.lower() != old_email) else (prev_email or email.lower())
+            else:
+                npm_email = email.lower()
+            settings['email'] = npm_email
+            new_creds = json.dumps({'email': settings['email'], 'password': password})
+            if existing and prev_raw is not None and prev_raw != new_creds:
+                files['credentials.json.panel-backup'] = prev_raw
+            files['credentials.json'] = new_creds
+            service.update(image=NPM_IMAGE, ports=['80:80', '443:443', '127.0.0.1:%s:81' % port],
                            volumes=['./data:/data', './letsencrypt:/etc/letsencrypt'])
+            data_dir = folder / 'data'
+            initialized = existing and data_dir.is_dir() and any(data_dir.iterdir())
+            if not initialized:
+                service['environment'] = {
+                    'INITIAL_ADMIN_EMAIL': settings['email'].replace('$', '$$'),
+                    'INITIAL_ADMIN_PASSWORD': password.replace('$', '$$'),
+                }
             services['npm'] = service
         else:
             service.update(image=NGINX_IMAGE, ports=['80:80', '443:443'],
@@ -246,8 +289,8 @@ class ManagedProxyMixin:
                 elif any(word in body for word in ('timed out','timeout','connection refused')):hint='证书验证连接失败，请检查 NPM 的网络和公网 80 / 443。'
             raise NPMAPIError(path,verb,error.code,compat=compat,hint=hint) from None
         except urllib.error.URLError as error:
-            raise NPMAPIError(path,verb,reason='timeout' if isinstance(error.reason,TimeoutError) else 'connect') from None
-        except TimeoutError:
+            raise NPMAPIError(path,verb,reason='timeout' if isinstance(error.reason,(TimeoutError,socket.timeout)) else 'connect') from None
+        except (TimeoutError, socket.timeout):
             raise NPMAPIError(path,verb,reason='timeout') from None
         except (OSError, http.client.HTTPException):
             raise NPMAPIError(path,verb,reason='connect') from None
@@ -260,67 +303,116 @@ class ManagedProxyMixin:
         # The API uses the original password; Compose escaping only applies to the deployment file.
         password = credentials['password']
         deadline = time.monotonic()+180
+        auth_failures = 0
         while True:
             try:
                 result = self._npm_request('tokens', {'identity': credentials['email'], 'secret': password})
                 if isinstance(result, dict) and isinstance(result.get('token'), str) and result['token']:return result['token']
+            except NPMAPIError as error:
+                if error.status in (401, 403):
+                    auth_failures += 1
+                    if auth_failures > 2:
+                        raise ValueError('NPM 管理账号或密码不匹配（HTTP %s）。若已在 NPM 修改密码或邮箱，请在配置页填写当前凭据后重试。' % error.status) from None
             except ValueError:
                 pass
             if time.monotonic()>=deadline:raise ValueError('NPM 尚未就绪或管理密码不匹配。请检查代理日志；若已在 NPM 修改密码，请在配置页填写当前密码后重试。')
             time.sleep(3)
 
-    def configure_npm(self):
+    def configure_npm(self, token=None):
         from manager import write_private
+        self._last_npm_host = None
+        self._last_npm_online = None
+        self._last_npm_token = None
         folder = self.proxy_folder();settings = self.proxy_settings();domain = settings['domain']
+        domain_norm = domain.rstrip('.').lower()
         label = getattr(self, 'route_label', '密码库')
         forward_host = getattr(self, 'forward_host', 'vaultwarden')
         forward_port = getattr(self, 'forward_port', 80)
         self.emit('正在连接 NPM 并配置' + label + ' HTTPS…')
-        token = self._npm_token()
+        token = token or self._npm_token()
+        if getattr(self, '_retain_npm_token', False):
+            self._last_npm_token = token
         self.emit('NPM 登录已通过，正在读取站点与证书。')
         state_path = folder/'route-state.json'
         state = json.loads(state_path.read_text()) if state_path.exists() else {}
         hosts = self._npm_request('nginx/proxy-hosts', token=token)
         if not isinstance(hosts,list) or not all(isinstance(h,dict) for h in hosts):raise ValueError('NPM 站点列表格式不正确。')
+        def _norm_domains(item):
+            return [d.rstrip('.').lower() for d in (item.get('domain_names') or []) if isinstance(d, str)]
         host = next((h for h in hosts if h.get('id')==state.get('host_id')), None)
-        if host and label == '面板' and (host.get('domain_names') != [domain] or host.get('forward_host') != state.get('forward_host', forward_host)
-                     or host.get('forward_port') != state.get('forward_port', forward_port)):
-            raise ValueError('已记录的 NPM 站点被修改，已保留当前站点。')
-        if not host and any(domain in (h.get('domain_names') or []) for h in hosts):
+        host_id = host.get('id') if host else None
+        if host:
+            expected_domain = (state.get('domain') or domain).rstrip('.').lower()
+            expected_host = state.get('forward_host', forward_host)
+            expected_port = state.get('forward_port', forward_port)
+            if (_norm_domains(host) != [expected_domain]
+                    or host.get('forward_host') != expected_host
+                    or host.get('forward_port') != expected_port
+                    or host.get('forward_scheme') not in (None, 'http')):
+                raise ValueError('已记录的 NPM 站点被修改，已保留当前站点。')
+        if any(h.get('id') != host_id and domain_norm in _norm_domains(h) for h in hosts):
             raise ValueError('此域名已存在于 NPM，已保留其配置。请先在 NPM 确认现有站点。')
         certificates = self._npm_request('nginx/certificates', token=token)
         if not isinstance(certificates,list) or not all(isinstance(c,dict) for c in certificates):raise ValueError('NPM 证书列表格式不正确。')
         now = datetime.datetime.now(datetime.timezone.utc)
+        renew_cutoff = now + datetime.timedelta(days=7)
         certificate = None
+        best_cert_key = None
         for item in certificates:
-            if item.get('provider')!='letsencrypt' or domain not in (item.get('domain_names') or []):continue
+            if item.get('provider')!='letsencrypt' or domain_norm not in _norm_domains(item):continue
             expires_raw = item.get('expires_on') or ''
             if not isinstance(expires_raw, str) or not expires_raw:continue
             try:
                 expires = datetime.datetime.fromisoformat(expires_raw.replace('Z','+00:00'))
                 if expires.tzinfo is None:expires=expires.replace(tzinfo=datetime.timezone.utc)
-                if expires>now:certificate=item;break
+                if expires>now:
+                    key = (expires > renew_cutoff, expires)
+                    if best_cert_key is None or key > best_cert_key:
+                        best_cert_key = key
+                        certificate = item
             except ValueError:pass
         if not certificate:
             self.emit('正在申请 HTTPS 证书；DNS 和端口不正确时此步骤会失败。')
             certificate = self._npm_request('nginx/certificates', {'provider':'letsencrypt','domain_names':[domain],
                 'meta':{'dns_challenge':False}}, token, timeout=180)
         if not isinstance(certificate,dict) or not isinstance(certificate.get('id'),int) or certificate['id']<=0:raise ValueError('NPM 未返回有效证书。')
+        preserved_defaults = {
+            'block_exploits': False, 'caching_enabled': False, 'access_list_id': 0,
+            'advanced_config': '', 'locations': [], 'meta': {},
+            'hsts_enabled': False, 'hsts_subdomains': False,
+        }
         payload = {'domain_names':[domain], 'forward_scheme':'http','forward_host':forward_host,'forward_port':forward_port,
-            'certificate_id':certificate['id'],'ssl_forced':True,'allow_websocket_upgrade':True,'http2_support':True,
-            'block_exploits':False,'caching_enabled':False,'access_list_id':0,'advanced_config':'','locations':[],'meta':{},
-            'hsts_enabled':False,'hsts_subdomains':False}
+            'certificate_id':certificate['id'],'ssl_forced':True,'allow_websocket_upgrade':True,'http2_support':True}
         if host:
+            # Preserve existing user-configured hardening/locations on the recorded host.
+            for key, default in preserved_defaults.items():
+                value = host.get(key)
+                if key == 'meta':
+                    payload[key] = dict(value) if isinstance(value, dict) else {}
+                elif key == 'locations':
+                    payload[key] = list(value) if isinstance(value, list) else []
+                elif value is not None:
+                    payload[key] = value
+                else:
+                    payload[key] = default
             # Only the explicitly recorded host may be changed; unrelated NPM sites are untouched.
+            created = False
             host = self._npm_request('nginx/proxy-hosts/%s'%int(host['id']), payload, token, method='PUT')
-        else:host = self._npm_request('nginx/proxy-hosts', payload, token)
+        else:
+            for key, default in preserved_defaults.items():
+                payload[key] = dict(default) if isinstance(default, dict) else list(default) if isinstance(default, list) else default
+            created = True
+            host = self._npm_request('nginx/proxy-hosts', payload, token)
         if not isinstance(host,dict) or not isinstance(host.get('id'),int) or host['id']<=0:raise ValueError('NPM 未返回有效站点。')
+        self._last_npm_host = {'id': host['id'], 'created': created, 'domain': domain}
         updated_state = {k: state[k] for k in ('network', 'email', 'email_source') if k in state}
-        updated_state.update({'host_id':host['id'],'certificate_id':certificate['id'],'domain':domain})
-        if label == '面板':
-            updated_state['forward_host'], updated_state['forward_port'] = forward_host, forward_port
+        updated_state.update({
+            'host_id': host['id'], 'certificate_id': certificate['id'], 'domain': domain,
+            'forward_host': forward_host, 'forward_port': forward_port,
+        })
         write_private(state_path,json.dumps(updated_state))
-        if (host.get('meta') or {}).get('nginx_online') is False:raise ValueError('NPM 站点已创建但未能加载，请查看代理日志后重试。')
+        self._last_npm_online = (host.get('meta') or {}).get('nginx_online')
+        if self._last_npm_online is False:raise ValueError('NPM 站点已创建但未能加载，请查看代理日志后重试。')
         self.emit('NPM 站点与 HTTPS 已配置，后续证书由 NPM 自动续期。')
 
     def deploy_managed_proxy(self, upgrade=False):
@@ -347,9 +439,12 @@ class ManagedProxyMixin:
                         if time.monotonic()>=deadline:raise ValueError('Nginx 未能启动，请查看代理日志。')
                         time.sleep(1)
                 if not certificate.exists():self._command(['docker','exec',CONTAINERS[kind],'nginx','-s','reload'])
+                email = str(settings.get('email', '')).strip()
+                if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email) or email.startswith('-'):
+                    raise ValueError('管理员邮箱格式无效，无法申请 HTTPS 证书。')
                 self.emit('正在申请或检查 Nginx HTTPS 证书…')
                 self._command(compose('run','--rm','certbot','certonly','--webroot','-w','/var/www/certbot',
-                    '--non-interactive','--agree-tos','--email',settings['email'],'--cert-name',domain,
+                    '--non-interactive','--agree-tos','--email='+email,'--cert-name',domain,
                     '--keep-until-expiring','-d',domain))
                 if not certificate.exists() or not (certificate.parent/'privkey.pem').exists():
                     raise ValueError('证书文件尚未生成，已保留此前的 Nginx 配置。')

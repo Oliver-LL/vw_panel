@@ -7,6 +7,60 @@
 
 const $ = id => document.getElementById(id);
 
+function setText(el, value) {
+  const next = String(value ?? '');
+  if (el && el.textContent !== next) el.textContent = next;
+}
+
+function setHidden(el, value) {
+  const next = !!value;
+  if (el && el.hidden !== next) el.hidden = next;
+}
+
+function setDisabled(el, value) {
+  const next = !!value;
+  if (el && el.disabled !== next) el.disabled = next;
+}
+
+function setClassName(el, value) {
+  if (el && el.className !== value) el.className = value;
+}
+
+function setAttr(el, name, value) {
+  const next = String(value);
+  if (el && el.getAttribute(name) !== next) el.setAttribute(name, next);
+}
+
+function parseVaultHttpsUrl(rawDomain) {
+  if (typeof rawDomain !== 'string') return null;
+  const trimmed = rawDomain.trim();
+  if (!trimmed || /^https:\/\/[^/?#]*@/i.test(trimmed)) return null;
+  try {
+    const candidate = new URL(trimmed);
+    if (candidate.protocol === 'https:' && !candidate.username && !candidate.password) return candidate;
+  } catch {}
+  return null;
+}
+
+function normalizeHostForCompare(rawValue) {
+  const text = String(rawValue || '').trim();
+  if (!text) return '';
+  try {
+    const candidate = new URL(text.includes('://') ? text : text.startsWith('//') ? 'https:' + text : 'https://' + text);
+    return candidate.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function isIpLiteral(hostname) {
+  const clean = String(hostname || '').replace(/^\[|\]$/g, '');
+  return /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$/.test(clean) || clean.includes(':');
+}
+
+const PANEL_PROTECT_FAILED_KEY = 'vw-panel-protect-failed';
+const WIZARD_ACTIONS = new Set(['remote-wizard', 'remote-continue', 'remote-oauth-start', 'remote-oauth-complete']);
+
 const THEME_STORAGE_KEY = 'vw-panel-theme';
 const THEME_ORDER = ['pro-dark', 'icloud-light', 'titanium'];
 const PANEL_THEMES = {
@@ -120,6 +174,15 @@ let environment = null;
 let settingsSnapshot = null;
 let presentationJob = null;
 let lastStatus = 0;
+let configLoadSeq = 0;
+let settingsLoadSeq = 0;
+let statusLoadSeq = 0;
+let taskPollSeq = 0;
+let lastPaintedJobSig = '';
+let lastRenderedResultSig = '';
+let lastStatusSig = '';
+let lastPanelUpdateSig = '';
+let lastOverviewVisualsSig = '';
 
 let timer = null;
 let refreshing = false;
@@ -147,6 +210,7 @@ let tokenStarting = false;
 let proxyLogPreference = '';
 let proxySourcePreference = 'auto';
 let autoProxyTarget = '';
+let lastAutoProxyTarget = '';
 let autoInstallMode = 'caddy';
 let proxyEnvironment = null;
 let proxyDetectionLoading = false;
@@ -154,11 +218,13 @@ let proxyDetectionSequence = 0;
 let proxyNetworkEdited = false;
 let proxyManualNetwork = '';
 let externalProxyMethod = '';
+let externalNpmEmailTouched = false;
 let npmCredentialsSequence = 0;
 
 let panelProxyOptions = [];
 let panelProxyScanning = false;
 let panelProxyChecked = false;
+let panelProxySequence = 0;
 let panelDomainSubmitting = false;
 let panelProxyMethod = '';
 let panelRepair = null;
@@ -177,6 +243,8 @@ let consolePollQueued = false;
 let consoleEpoch = 0;
 
 let wizardId = '';
+let wizardJobId = '';
+let wizardEditingName = '';
 let browserOAuthWizard = '';
 let resultSeen = '';
 let lastLive = 0;
@@ -432,6 +500,7 @@ let glassSelectItems = [];
 let glassSelectActiveIdx = -1;
 let glassSelectTypeBuf = '';
 let glassSelectTypeTimer = 0;
+let glassSelectOptionSig = '';
 
 const supportsPopoverApi = typeof HTMLElement !== 'undefined' && typeof HTMLElement.prototype.showPopover === 'function';
 
@@ -503,6 +572,7 @@ function closeGlassSelect({ restoreFocus = false } = {}) {
   glassSelectItems = [];
   glassSelectActiveIdx = -1;
   glassSelectTypeBuf = '';
+  glassSelectOptionSig = '';
   if (prev) {
     delete prev.dataset.glassOpen;
     prev.setAttribute('aria-expanded', 'false');
@@ -516,6 +586,7 @@ function closeGlassSelect({ restoreFocus = false } = {}) {
         if (glassSelectMenu.matches(':popover-open')) glassSelectMenu.hidePopover();
       } catch {}
     }
+    glassSelectMenu.classList.remove('is-live-updated');
     glassSelectMenu.hidden = true;
     glassSelectMenu.replaceChildren();
     if (glassSelectMenu.parentElement !== document.body) {
@@ -527,6 +598,13 @@ function closeGlassSelect({ restoreFocus = false } = {}) {
 function commitGlassSelectOption(optionValue) {
   const select = activeGlassSelect;
   if (!select) return;
+  const validOption = Array.from(select.options).some(
+    o => o.value === optionValue && !o.hidden && !o.disabled && !o.parentElement?.disabled
+  );
+  if (!select.isConnected || select.disabled || !validOption) {
+    closeGlassSelect();
+    return;
+  }
   const changed = select.value !== optionValue;
   select.value = optionValue;
   closeGlassSelect({ restoreFocus: true });
@@ -536,7 +614,11 @@ function commitGlassSelectOption(optionValue) {
   }
 }
 
-function positionGlassSelectMenu(select, menu) {
+function setStyleProp(el, prop, value) {
+  if (el.style[prop] !== value) el.style[prop] = value;
+}
+
+function positionGlassSelectMenu(select, menu, { inPlace = false } = {}) {
   const host = select.closest('dialog[open]') || document.body;
   if (menu.parentElement !== host) {
     if (supportsPopoverApi) {
@@ -546,12 +628,15 @@ function positionGlassSelectMenu(select, menu) {
     }
     host.append(menu);
   }
-  menu.hidden = false;
+  if (!inPlace || menu.hidden) menu.hidden = false;
   let inTopLayer = false;
   if (supportsPopoverApi) {
     try {
-      if (!menu.matches(':popover-open')) menu.showPopover();
       inTopLayer = menu.matches(':popover-open');
+      if (!inTopLayer) {
+        menu.showPopover();
+        inTopLayer = menu.matches(':popover-open');
+      }
     } catch {
       inTopLayer = false;
     }
@@ -560,47 +645,62 @@ function positionGlassSelectMenu(select, menu) {
   const origin = inTopLayer ? { left: 0, top: 0 } : getFixedContainingOrigin(host);
   const minWidth = Math.min(Math.max(Math.round(rect.width), 176), Math.max(176, innerWidth - 16));
   const maxWidth = Math.min(Math.max(minWidth, 440), Math.max(176, innerWidth - 16));
-  menu.style.minWidth = minWidth + 'px';
-  menu.style.maxWidth = maxWidth + 'px';
+  setStyleProp(menu, 'minWidth', minWidth + 'px');
+  setStyleProp(menu, 'maxWidth', maxWidth + 'px');
   menu.style.width = 'max-content';
   const width = Math.min(maxWidth, Math.max(minWidth, Math.ceil(menu.getBoundingClientRect().width)));
-  menu.style.width = width + 'px';
+  setStyleProp(menu, 'width', width + 'px');
   menu.style.maxHeight = '';
   const measuredHeight = Math.min(menu.scrollHeight + 2, 340);
   const spaceBelow = innerHeight - rect.bottom - 14;
   const spaceAbove = rect.top - 14;
   const openAbove = spaceBelow < Math.min(measuredHeight, 180) && spaceAbove > spaceBelow;
   const maxHeight = Math.max(96, Math.min(340, openAbove ? spaceAbove : spaceBelow));
-  menu.style.maxHeight = maxHeight + 'px';
+  setStyleProp(menu, 'maxHeight', maxHeight + 'px');
   const actualHeight = Math.min(menu.scrollHeight + 2, maxHeight);
   const left = Math.max(8, Math.min(rect.left, innerWidth - width - 8));
   const top = openAbove ? Math.max(8, rect.top - actualHeight - 6) : Math.min(innerHeight - actualHeight - 8, rect.bottom + 6);
   menu.classList.toggle('is-above', openAbove);
-  menu.style.left = Math.round(left - origin.left) + 'px';
-  menu.style.top = Math.round(top - origin.top) + 'px';
+  setStyleProp(menu, 'left', Math.round(left - origin.left) + 'px');
+  setStyleProp(menu, 'top', Math.round(top - origin.top) + 'px');
 }
 
-function openGlassSelect(select) {
-  if (!isGlassSelectEligible(select)) return;
-  if (activeGlassSelect === select) {
-    closeGlassSelect({ restoreFocus: true });
-    return;
+function glassSelectSignature(select) {
+  const parts = ['v=' + select.value];
+  for (const child of select.children) {
+    if (child.tagName === 'OPTGROUP') {
+      if (child.hidden) continue;
+      parts.push('g:' + (child.label || '') + '|' + (child.disabled ? '1' : '0'));
+      for (const opt of child.children) {
+        if (opt.tagName === 'OPTION' && !opt.hidden) {
+          parts.push(
+            'o:' + opt.value + '|' + (opt.textContent || opt.label || '') + '|' + (opt.disabled || child.disabled ? '1' : '0')
+          );
+        }
+      }
+    } else if (child.tagName === 'OPTION' && !child.hidden) {
+      parts.push('o:' + child.value + '|' + (child.textContent || child.label || '') + '|' + (child.disabled ? '1' : '0'));
+    }
   }
-  closeGlassSelect();
-  const menu = ensureGlassSelectMenu();
+  return parts.join('\n');
+}
+
+function buildGlassSelectFragment(select) {
   const frag = document.createDocumentFragment();
   const buttons = [];
   let selectedIdx = -1;
 
-  const appendOption = opt => {
+  const appendOption = (opt, groupDisabled = false) => {
     if (opt.hidden) return;
+    const isDisabled = !!opt.disabled || groupDisabled;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'glass-select-option';
     btn.setAttribute('role', 'option');
+    btn.dataset.optionValue = opt.value;
     const isSelected = opt.value === select.value;
     btn.setAttribute('aria-selected', String(isSelected));
-    btn.disabled = !!opt.disabled;
+    btn.disabled = isDisabled;
     const check = document.createElement('span');
     check.className = 'glass-select-check';
     check.setAttribute('aria-hidden', 'true');
@@ -621,7 +721,7 @@ function openGlassSelect(select) {
     label.textContent = opt.textContent || opt.label || '';
     btn.append(check, label);
     const myIdx = buttons.length;
-    if (isSelected && !opt.disabled) selectedIdx = myIdx;
+    if (isSelected && !isDisabled) selectedIdx = myIdx;
     btn.addEventListener('pointerenter', () => {
       if (!btn.disabled) setGlassSelectHighlight(myIdx, false);
     });
@@ -645,16 +745,30 @@ function openGlassSelect(select) {
       heading.textContent = child.label || '';
       frag.append(heading);
       for (const opt of child.children) {
-        if (opt.tagName === 'OPTION') appendOption(opt);
+        if (opt.tagName === 'OPTION') appendOption(opt, !!child.disabled);
       }
     } else if (child.tagName === 'OPTION') {
-      appendOption(child);
+      appendOption(child, false);
     }
   }
+  return { frag, buttons, selectedIdx };
+}
+
+function openGlassSelect(select) {
+  if (!isGlassSelectEligible(select)) return;
+  if (activeGlassSelect === select) {
+    closeGlassSelect({ restoreFocus: true });
+    return;
+  }
+  closeGlassSelect();
+  const menu = ensureGlassSelectMenu();
+  const { frag, buttons, selectedIdx } = buildGlassSelectFragment(select);
   if (!buttons.length) return;
+  menu.classList.remove('is-live-updated');
   menu.replaceChildren(frag);
   activeGlassSelect = select;
   glassSelectItems = buttons;
+  glassSelectOptionSig = glassSelectSignature(select);
   select.dataset.glassOpen = 'true';
   select.setAttribute('aria-expanded', 'true');
   positionGlassSelectMenu(select, menu);
@@ -663,9 +777,33 @@ function openGlassSelect(select) {
 }
 
 function refreshOpenGlassSelect(select) {
-  if (!select || activeGlassSelect !== select) return;
-  closeGlassSelect();
-  openGlassSelect(select);
+  if (!select || activeGlassSelect !== select || !glassSelectMenu) return;
+  if (!select.isConnected || !isGlassSelectEligible(select)) {
+    closeGlassSelect();
+    return;
+  }
+  const nextSig = glassSelectSignature(select);
+  if (nextSig === glassSelectOptionSig) return;
+  const prevScrollTop = glassSelectMenu.scrollTop;
+  const prevActiveValue = glassSelectItems[glassSelectActiveIdx]?.dataset.optionValue;
+  const { frag, buttons, selectedIdx } = buildGlassSelectFragment(select);
+  if (!buttons.length) {
+    closeGlassSelect();
+    return;
+  }
+  glassSelectOptionSig = nextSig;
+  glassSelectMenu.classList.add('is-live-updated');
+  glassSelectMenu.replaceChildren(frag);
+  glassSelectItems = buttons;
+  positionGlassSelectMenu(select, glassSelectMenu, { inPlace: true });
+  const maxScroll = Math.max(0, glassSelectMenu.scrollHeight - glassSelectMenu.clientHeight);
+  glassSelectMenu.scrollTop = Math.min(prevScrollTop, maxScroll);
+  let nextIdx =
+    prevActiveValue !== undefined
+      ? buttons.findIndex(b => !b.disabled && b.dataset.optionValue === prevActiveValue)
+      : -1;
+  if (nextIdx < 0) nextIdx = selectedIdx >= 0 ? selectedIdx : buttons.findIndex(b => !b.disabled);
+  setGlassSelectHighlight(nextIdx, false);
 }
 
 function initGlassSelectPopovers() {
@@ -804,10 +942,18 @@ function initGlassSelectPopovers() {
   addEventListener(
     'scroll',
     event => {
-      if (isThemeQuickMenuOpen()) closeThemeQuickMenu();
+      const target = event.target;
+      if (isThemeQuickMenuOpen()) {
+        const toggle = $('theme-quick-toggle');
+        if (target === document || (target instanceof Node && toggle && target.contains(toggle))) {
+          closeThemeQuickMenu();
+        }
+      }
       if (!activeGlassSelect || !glassSelectMenu) return;
-      if (event.target === glassSelectMenu || (event.target instanceof Node && glassSelectMenu.contains(event.target))) return;
-      closeGlassSelect();
+      if (target === glassSelectMenu || (target instanceof Node && glassSelectMenu.contains(target))) return;
+      if (target === document || (target instanceof Node && target.contains(activeGlassSelect))) {
+        closeGlassSelect();
+      }
     },
     { capture: true, passive: true }
   );
@@ -1222,6 +1368,8 @@ function isSessionTransition(error) {
 
 function invalidateAuth(phase) {
   dismissActionDialog();
+  closeGlassSelect();
+  closeThemeQuickMenu();
   setMobileNav(false);
   resetLocalStorageWizard({ clearDraft: true });
   presetSubmitted = null;
@@ -1229,8 +1377,22 @@ function invalidateAuth(phase) {
   taskStarting = false;
   lastAutoOpenedTaskKey = '';
   lastSavedOriginsKey = '';
+  lastPaintedJobSig = '';
+  lastRenderedResultSig = '';
+  resultSeen = '';
+  lastStatusSig = '';
+  lastPanelUpdateSig = '';
+  lastSecurityChecklistKey = '';
+  lastOverviewTargetsKey = '';
+  lastArchiveLegendKey = '';
+  lastOverviewVisualsSig = '';
+  configLoadSeq++;
+  settingsLoadSeq++;
+  statusLoadSeq++;
+  taskPollSeq++;
   savingForms.clear();
   externalProxyMethod = '';
+  externalNpmEmailTouched = false;
   npmCredentialsSequence++;
   $('external-npm-form').reset();
   clearPasswordInputs($('external-npm-form'));
@@ -1276,8 +1438,13 @@ function invalidateAuth(phase) {
   proxyManualNetwork = '';
   proxySourcePreference = 'auto';
   autoProxyTarget = '';
+  lastAutoProxyTarget = '';
   autoInstallMode = 'caddy';
   proxyLogPreference = '';
+  panelProxyOptions = [];
+  panelProxyChecked = false;
+  panelProxyScanning = false;
+  panelProxySequence++;
   $('npm-credentials').hidden = true;
   $('npm-login-password').value = '';
   $('npm-login-password').type = 'password';
@@ -1424,6 +1591,7 @@ function showLogin(message = '') {
   if ($('live-logs')) $('live-logs').checked = false;
   lastLive = 0;
   closeGlassSelect();
+  closeThemeQuickMenu();
   dirty.clear();
   formBaselines.clear();
   envBaselines.clear();
@@ -1448,7 +1616,18 @@ async function enter(session, epoch = authEpoch) {
   if (!timer) timer = setInterval(poll, 1500);
   checkPanelUpdates(false);
   const panelRoute = settingsSnapshot?.panel_route;
-  if (panelRoute?.origin === location.origin && !panelRoute.protected) {
+  let prevProtectFailedOrigin = '';
+  try {
+    prevProtectFailedOrigin = sessionStorage.getItem(PANEL_PROTECT_FAILED_KEY) || '';
+  } catch {}
+  if (
+    panelRoute?.origin === location.origin &&
+    !panelRoute.protected &&
+    !taskRunning &&
+    !panelUpdating &&
+    !consoleRunning &&
+    prevProtectFailedOrigin !== panelRoute.origin
+  ) {
     await protectPanelPort();
   }
 }
@@ -1531,7 +1710,7 @@ let preserveNoticeOnNextHash = false;
 
 function route() {
   const requested = location.hash.slice(1);
-  const page = requested === 'restore' ? 'archives' : requested in PAGE_NAMES ? requested : 'overview';
+  const page = requested === 'restore' ? 'archives' : Object.hasOwn(PAGE_NAMES, requested) ? requested : 'overview';
   if (requested === 'restore' && authPhase === 'authenticated') {
     history.replaceState(null, '', '#archives');
     requestAnimationFrame(() => {
@@ -1618,6 +1797,11 @@ function mountWorkspaceDialogs() {
       if (dialog.id === 'storage-dialog' && !dialog.open) {
         $('preset-card').hidden = true;
         resetPasswordVisibility($('preset-card'));
+        dirty.delete('preset-form');
+        dirty.delete('wizard-start-form');
+      }
+      if (dialog.id === 'target-dialog' && !dialog.open) {
+        dirty.delete('target-editor-form');
       }
       if (dialog.id === 'restore-backup-dialog' && !dialog.open) {
         resetPasswordVisibility($('restore-form'));
@@ -1771,20 +1955,20 @@ function updateGroupSummaries() {
     }
 
     const statusEl = group.querySelector('.group-status');
-    statusEl.textContent = status;
-    statusEl.hidden = !status;
+    setText(statusEl, status);
+    setHidden(statusEl, !status);
 
     const form = group.closest('form') || group.querySelector('form');
     const formId = form?.getAttribute('id') || '';
     if (formId) {
-      if (formId === 'token-form') {
-        const hasVal = !!(form.elements.password?.value || form.elements.confirmation?.value);
-        group.dataset.changed = hasVal ? 'true' : 'false';
-      } else {
-        group.dataset.changed = dirty.has(formId) ? 'true' : 'false';
-      }
+      const nextChanged =
+        formId === 'token-form'
+          ? !!(form.elements.password?.value || form.elements.confirmation?.value)
+          : dirty.has(formId);
+      const changedStr = nextChanged ? 'true' : 'false';
+      if (group.dataset.changed !== changedStr) group.dataset.changed = changedStr;
     }
-    group.querySelector('.group-changed').hidden = group.dataset.changed !== 'true';
+    setHidden(group.querySelector('.group-changed'), group.dataset.changed !== 'true');
   }
 }
 
@@ -1795,8 +1979,14 @@ function serializeFormState(id) {
   const skipPushCreds = id === 'push-form' && !form.elements.enabled?.checked;
   const skipNotifyFields = id === 'notifications-form' && !form.elements.MAIL_SMTP_ENABLE?.checked;
   const skipBackupZip = id === 'backup-form' && !form.elements.ZIP_ENABLE?.checked;
+  const coreMode = id === 'core-form' ? form.elements.mode?.value || '' : '';
   for (const field of form.elements) {
-    if (!field.name) continue;
+    if (!field.name || field.disabled) continue;
+    if (id === 'core-form') {
+      if ((field.name === 'NPM_ADMIN_PORT' || field.name === 'NPM_ADMIN_PASSWORD') && coreMode !== 'npm') continue;
+      if (field.name === 'port' && coreMode !== 'host_ext') continue;
+      if (field.name === 'network' && coreMode !== 'docker_ext') continue;
+    }
     if (skipPushCreds && field.closest('#push-credentials')) continue;
     if (skipNotifyFields && field.closest('#notifications-fields')) continue;
     if (skipBackupZip && (field.closest('#backup-zip-fields') || field.closest('#backup-password-field'))) continue;
@@ -1808,7 +1998,8 @@ function serializeFormState(id) {
 function setFormGroupChanged(form, changed) {
   if (!form) return;
   const group = form.closest('.config-group') || form.querySelector('.config-group');
-  if (group) group.dataset.changed = changed ? 'true' : 'false';
+  const next = changed ? 'true' : 'false';
+  if (group && group.dataset.changed !== next) group.dataset.changed = next;
 }
 
 function captureFormBaseline(id) {
@@ -1825,7 +2016,8 @@ function syncFormDirty(id) {
   if (!form) return false;
   if (id === 'core-env-form' || id === 'backup-env-form') {
     const scope = id === 'core-env-form' ? 'core' : 'backup';
-    const isDirty = envBaselines.has(scope) ? serializeEnvironmentState(scope) !== envBaselines.get(scope) : true;
+    if (!envBaselines.has(scope)) return false;
+    const isDirty = serializeEnvironmentState(scope) !== envBaselines.get(scope);
     if (isDirty) dirty.add(id);
     else dirty.delete(id);
     setFormGroupChanged(form, isDirty);
@@ -1836,7 +2028,8 @@ function syncFormDirty(id) {
     setFormGroupChanged(form, hasVal);
     return hasVal;
   }
-  const isDirty = formBaselines.has(id) ? serializeFormState(id) !== formBaselines.get(id) : true;
+  if (!formBaselines.has(id)) return false;
+  const isDirty = serializeFormState(id) !== formBaselines.get(id);
   if (isDirty) dirty.add(id);
   else dirty.delete(id);
   setFormGroupChanged(form, isDirty);
@@ -1922,6 +2115,7 @@ for (const id of [
   'mail-form',
   'backup-form',
   'preset-form',
+  'wizard-start-form',
   'advanced-form',
   'push-form',
   'notifications-form',
@@ -1949,26 +2143,26 @@ function proxyContext(value) {
 
 function renderVaultAddresses() {
   const rawDomain = cfg?.core?.DOMAIN || '';
-  let url = null;
-  try {
-    const candidate = new URL(rawDomain);
-    if (candidate.protocol === 'https:' && !candidate.username && !candidate.password) url = candidate;
-  } catch {}
-  $('vault-url').textContent = rawDomain || '完成配置后显示';
+  const url = parseVaultHttpsUrl(rawDomain);
+  setText($('vault-url'), rawDomain || '完成配置后显示');
   const admin = url ? new URL('/admin', url).href : '';
-  $('vault-admin-url').textContent = admin || '完成配置后显示';
-  $('copy-vault-url').hidden = !url;
-  $('copy-vault-admin-url').hidden = !admin;
+  setText($('vault-admin-url'), admin || '完成配置后显示');
+  setHidden($('copy-vault-url'), !url);
+  setHidden($('copy-vault-admin-url'), !admin);
   for (const [id, value] of [
     ['open-vault', url?.href],
     ['open-vault-admin', admin],
   ]) {
     const link = $(id);
-    link.hidden = !value;
-    if (value) link.href = value;
-    else link.removeAttribute('href');
+    setHidden(link, !value);
+    if (value) {
+      if (link.href !== value) link.href = value;
+    } else if (link.hasAttribute('href')) {
+      link.removeAttribute('href');
+    }
   }
-  $('open-vault-admin').title = cfg?.admin_set ? '使用密码库管理口令登录' : '需先设置密码库管理口令';
+  const adminTitle = cfg?.admin_set ? '使用密码库管理口令登录' : '需先设置密码库管理口令';
+  if ($('open-vault-admin').title !== adminTitle) $('open-vault-admin').title = adminTitle;
 }
 
 const REMOTE_TYPE_LABELS = {
@@ -1989,10 +2183,10 @@ let lastArchiveLegendKey = '';
 function setActionMetaPill(id, text, tone = '') {
   const pill = $(id);
   if (!pill) return;
-  pill.hidden = !text;
-  pill.textContent = text || '';
-  pill.classList.remove('is-good', 'is-warn');
-  if (tone) pill.classList.add(tone);
+  setHidden(pill, !text);
+  setText(pill, text || '');
+  const nextClass = 'action-meta-pill' + (tone ? ' ' + tone : '');
+  setClassName(pill, nextClass);
 }
 
 function createCheckIconSvg(ok) {
@@ -2017,11 +2211,7 @@ function syncOverviewAppleVisuals() {
   const orb = $('overview-orb');
   if (!orb) return;
   const rawDomain = cfg?.core?.DOMAIN || '';
-  let parsedUrl = null;
-  try {
-    const candidate = new URL(rawDomain);
-    if (candidate.protocol === 'https:' && !candidate.username && !candidate.password) parsedUrl = candidate;
-  } catch {}
+  const parsedUrl = parseVaultHttpsUrl(rawDomain);
 
   const containers = Array.isArray(environment?.containers) ? environment.containers : [];
   const core = containers.find(row => row.Names === 'vaultwarden');
@@ -2032,51 +2222,89 @@ function syncOverviewAppleVisuals() {
   const backupActive = !stateUnknown && backup?.State === 'running';
   const corePending = cfg?.application?.core === 'pending';
   const backupPending = cfg?.application?.backup === 'pending';
+  const files = Array.isArray(cfg?.files) ? cfg.files : [];
+  const targets = Array.isArray(cfg?.extras?.targets) ? cfg.extras.targets : [];
+  const remotes = Array.isArray(cfg?.extras?.remotes) ? cfg.extras.remotes : [];
+  const panelProtected = Boolean(settingsSnapshot?.panel_route?.protected);
+  const panelRouteOrigin = settingsSnapshot?.panel_route?.origin || '';
+  const originsList = Array.isArray(settingsSnapshot?.origins) ? settingsSnapshot.origins : [];
+  const overviewSig = JSON.stringify([
+    rawDomain,
+    active,
+    stopped,
+    backupActive,
+    stateUnknown,
+    !!core,
+    corePending,
+    backupPending,
+    !!cfg,
+    cfg?.configured || false,
+    cfg?.directory || '',
+    cfg?.mode || '',
+    cfg?.port || '',
+    cfg?.network || '',
+    !!cfg?.admin_set,
+    cfg?.core?.SMTP_HOST || '',
+    cfg?.core?.SIGNUPS_ALLOWED || '',
+    !!cfg?.extras?.push?.enabled,
+    cfg?.extras?.notifications?.MAIL_SMTP_ENABLE || '',
+    !!cfg?.backup_configured,
+    cfg?.backup?.CRON || '',
+    panelProtected,
+    panelRouteOrigin,
+    originsList,
+    files.map(f => [f?.name || '', Number(f?.size) || 0]),
+    targets.map(t => [t?.name || '', t?.directory || t?.path || '', t?.enabled !== false]),
+    remotes.map(r => [r?.name || '', r?.type || '']),
+    presentationJob?.id || '',
+    presentationJob?.state || 'idle',
+    presentationJob?.title || '',
+  ]);
+  if (overviewSig === lastOverviewVisualsSig) return;
+  lastOverviewVisualsSig = overviewSig;
 
   const orbState = active ? 'is-running' : stopped ? 'is-stopped' : 'is-idle';
-  orb.classList.remove('is-running', 'is-stopped', 'is-idle');
-  orb.classList.add(orbState);
+  if (!orb.classList.contains(orbState)) {
+    orb.classList.remove('is-running', 'is-stopped', 'is-idle');
+    orb.classList.add(orbState);
+  }
 
   const heroBadge = $('overview-hero-badge');
-  if (heroBadge) {
+  if (heroBadge && !heroBadge.classList.contains(orbState)) {
     heroBadge.classList.remove('is-running', 'is-stopped', 'is-idle');
     heroBadge.classList.add(orbState);
   }
 
-  const heroDomain = $('overview-hero-domain');
-  if (heroDomain) {
-    heroDomain.textContent = parsedUrl ? parsedUrl.host : rawDomain || (cfg ? '尚未配置密码库域名' : '读取中…');
-  }
-
-  const heroDir = $('overview-hero-dir');
-  if (heroDir) {
-    heroDir.textContent = (active || stopped) && cfg?.directory ? ' · ' + cfg.directory : '';
-  }
+  setText($('overview-hero-domain'), parsedUrl ? parsedUrl.host : rawDomain || (cfg ? '尚未配置密码库域名' : '读取中…'));
+  setText($('overview-hero-dir'), (active || stopped) && cfg?.directory ? ' · ' + cfg.directory : '');
 
   const subtitle = $('overview-subtitle');
   if (subtitle && cfg && environment) {
-    subtitle.textContent = active
-      ? backupActive
-        ? '主服务与自动备份均正常运行中，数据持续受保护。'
-        : '主服务正常运行中，建议启用自动备份保障数据安全。'
-      : stopped
-      ? '密码库服务当前已暂停，已有配置与本地数据保持完整。'
-      : '实时查看密码库运行状态、安全防护与备份归档。';
+    setText(
+      subtitle,
+      active
+        ? backupActive
+          ? '主服务与自动备份均正常运行中，数据持续受保护。'
+          : '主服务正常运行中，建议启用自动备份保障数据安全。'
+        : stopped
+        ? '密码库服务当前已暂停，已有配置与本地数据保持完整。'
+        : '实时查看密码库运行状态、安全防护与备份归档。'
+    );
   }
 
   const proxyModeEl = $('overview-proxy-mode');
   const proxyDetailEl = $('overview-proxy-detail');
   if (proxyModeEl && proxyDetailEl) {
     const mode = cfg?.mode || '';
-    proxyModeEl.textContent = cfg?.configured ? OVERVIEW_PROXY_LABELS[mode] || mode || '已配置' : '未配置';
+    setText(proxyModeEl, cfg?.configured ? OVERVIEW_PROXY_LABELS[mode] || mode || '已配置' : '未配置');
     if (!cfg?.configured) {
-      proxyDetailEl.textContent = '等待选择访问方式';
+      setText(proxyDetailEl, '等待选择访问方式');
     } else if (mode === 'host_ext') {
-      proxyDetailEl.textContent = cfg.port ? '127.0.0.1:' + cfg.port : '宿主机端口转发';
+      setText(proxyDetailEl, cfg.port ? '127.0.0.1:' + cfg.port : '宿主机端口转发');
     } else if (cfg.network) {
-      proxyDetailEl.textContent = '网络 ' + cfg.network;
+      setText(proxyDetailEl, '网络 ' + cfg.network);
     } else {
-      proxyDetailEl.textContent = parsedUrl ? 'HTTPS 已配置' : '请确认 HTTPS 域名';
+      setText(proxyDetailEl, parsedUrl ? 'HTTPS 已配置' : '请确认 HTTPS 域名');
     }
   }
 
@@ -2084,44 +2312,36 @@ function syncOverviewAppleVisuals() {
   const adminDetailEl = $('overview-admin-detail');
   if (adminStatusEl && adminDetailEl) {
     const adminSet = !!cfg?.admin_set;
-    adminStatusEl.textContent = cfg ? (adminSet ? '已保护' : '未设置') : '—';
+    setText(adminStatusEl, cfg ? (adminSet ? '已保护' : '未设置') : '—');
     adminStatusEl.classList.toggle('good', adminSet);
     adminStatusEl.classList.toggle('warn', !!cfg && !adminSet);
-    adminDetailEl.textContent = adminSet ? '离线 Argon2id 哈希' : '建议设置 /admin 口令';
+    setText(adminDetailEl, adminSet ? '离线 Argon2id 哈希' : '建议设置 /admin 口令');
   }
 
   const mailStatusEl = $('overview-mail-status');
   const mailDetailEl = $('overview-mail-detail');
   if (mailStatusEl && mailDetailEl) {
     if (!cfg) {
-      mailStatusEl.textContent = '—';
-      mailDetailEl.textContent = '等待读取服务配置';
+      setText(mailStatusEl, '—');
+      setText(mailDetailEl, '等待读取服务配置');
     } else {
       const smtpOn = !!cfg.core?.SMTP_HOST;
       const pushOn = !!cfg.extras?.push?.enabled;
       const notifyOn = cfg.extras?.notifications?.MAIL_SMTP_ENABLE === 'true';
-      mailStatusEl.textContent = smtpOn ? 'SMTP 已连接' : notifyOn ? '仅备份通知' : '未配置';
+      setText(mailStatusEl, smtpOn ? 'SMTP 已连接' : notifyOn ? '仅备份通知' : '未配置');
       mailStatusEl.classList.toggle('good', smtpOn);
       const parts = [];
       if (smtpOn) parts.push(cfg.core.SMTP_HOST);
       parts.push(pushOn ? '移动推送已开启' : '推送未开启');
-      mailDetailEl.textContent = parts.join(' · ');
+      setText(mailDetailEl, parts.join(' · '));
     }
   }
 
-  const backupCronEl = $('overview-backup-cron');
-  if (backupCronEl) {
-    backupCronEl.textContent = cfg?.backup_configured && cfg.backup?.CRON ? cfg.backup.CRON : '未配置';
-  }
-
-  const signupEl = $('overview-signup-state');
-  if (signupEl) {
-    if (!cfg?.configured) {
-      signupEl.textContent = '未配置';
-    } else {
-      signupEl.textContent = cfg.core?.SIGNUPS_ALLOWED === 'false' ? '已关闭' : '允许注册';
-    }
-  }
+  setText($('overview-backup-cron'), cfg?.backup_configured && cfg.backup?.CRON ? cfg.backup.CRON : '未配置');
+  setText(
+    $('overview-signup-state'),
+    !cfg?.configured ? '未配置' : cfg.core?.SIGNUPS_ALLOWED === 'false' ? '已关闭' : '允许注册'
+  );
 
   // Real 5-point security readiness ring + clickable checklist card
   const ringProgress = $('security-ring-progress');
@@ -2131,10 +2351,10 @@ function syncOverviewAppleVisuals() {
   const ringHint = $('security-ring-hint');
   if (cfg && ringProgress && ringScore && ringRatio && ringLabel && ringHint) {
     const panelHttps = Boolean(
-      settingsSnapshot?.panel_route?.domain ||
-        (settingsSnapshot?.origins || []).some(origin => typeof origin === 'string' && origin.startsWith('https://'))
+      panelRouteOrigin ||
+        originsList.some(origin => typeof origin === 'string' && origin.startsWith('https://'))
     );
-    const panelHardened = Boolean(settingsSnapshot?.protected || panelHttps);
+    const panelHardened = Boolean(panelProtected || panelHttps);
     const checks = [
       {
         id: 'https',
@@ -2180,7 +2400,7 @@ function syncOverviewAppleVisuals() {
         id: 'panel',
         ok: panelHardened,
         title: '管理面板访问加固',
-        detail: settingsSnapshot?.protected
+        detail: panelProtected
           ? '已配置面板入口并限制公网直连端口'
           : panelHttps
           ? '已配置 HTTPS 面板访问域名'
@@ -2192,26 +2412,25 @@ function syncOverviewAppleVisuals() {
     ];
     const passed = checks.filter(item => item.ok).length;
     const total = checks.length;
-    const offset = SECURITY_RING_CIRCUMFERENCE * (1 - passed / total);
-    ringProgress.style.strokeDashoffset = offset.toFixed(1);
+    const offset = (SECURITY_RING_CIRCUMFERENCE * (1 - passed / total)).toFixed(1);
+    if (ringProgress.style.strokeDashoffset !== offset) ringProgress.style.strokeDashoffset = offset;
     ringProgress.classList.toggle('is-good', passed >= 4);
     ringProgress.classList.toggle('is-warn', passed <= 2);
-    ringScore.textContent = String(Math.round((passed / total) * 100));
-    ringRatio.textContent = passed + '/' + total;
-    ringLabel.textContent = passed === total ? '全部就绪' : passed >= 4 ? '防护良好' : passed >= 2 ? '建议加固' : '待完善';
+    setText(ringScore, String(Math.round((passed / total) * 100)));
+    setText(ringRatio, passed + '/' + total);
+    setText(ringLabel, passed === total ? '全部就绪' : passed >= 4 ? '防护良好' : passed >= 2 ? '建议加固' : '待完善');
     const firstMissing = checks.find(item => !item.ok);
-    ringHint.textContent = firstMissing ? '下一步：' + firstMissing.missing : '5 项安全基线已全部达成';
+    setText(ringHint, firstMissing ? '下一步：' + firstMissing.missing : '5 项安全基线已全部达成');
 
     const checklistBadge = $('overview-checklist-badge');
     if (checklistBadge) {
-      checklistBadge.textContent = passed + ' / ' + total + ' 通过';
-      checklistBadge.className = 'badge' + (passed === total ? ' success' : '');
+      setText(checklistBadge, passed + ' / ' + total + ' 通过');
+      setClassName(checklistBadge, 'badge' + (passed === total ? ' success' : ''));
     }
-    const checklistSummary = $('overview-checklist-summary');
-    if (checklistSummary) {
-      checklistSummary.textContent =
-        passed === total ? '全部安全基线已就绪，点击任意项可复核配置。' : '还有 ' + (total - passed) + ' 项建议完善，点击可直接跳转设置。';
-    }
+    setText(
+      $('overview-checklist-summary'),
+      passed === total ? '全部安全基线已就绪，点击任意项可复核配置。' : '还有 ' + (total - passed) + ' 项建议完善，点击可直接跳转设置。'
+    );
     const listBox = $('overview-security-list');
     const nextKey = JSON.stringify(checks.map(c => [c.id, c.ok, c.detail]));
     if (listBox && nextKey !== lastSecurityChecklistKey) {
@@ -2252,7 +2471,6 @@ function syncOverviewAppleVisuals() {
   }
 
   // Real local archive breakdown + format legend
-  const files = Array.isArray(cfg?.files) ? cfg.files : [];
   let zipBytes = 0;
   let sevenZBytes = 0;
   let otherBytes = 0;
@@ -2264,15 +2482,15 @@ function syncOverviewAppleVisuals() {
   }
   const primaryBytes = zipBytes + otherBytes;
   const totalBytes = primaryBytes + sevenZBytes;
-  if ($('overview-archive-count')) $('overview-archive-count').textContent = files.length + ' 份';
-  if ($('overview-archive-size')) $('overview-archive-size').textContent = formatSize(totalBytes);
+  setText($('overview-archive-count'), files.length + ' 份');
+  setText($('overview-archive-size'), formatSize(totalBytes));
   if ($('overview-archive-zip')) {
-    const pct = totalBytes > 0 ? (primaryBytes / totalBytes) * 100 : 0;
-    $('overview-archive-zip').style.width = pct.toFixed(1) + '%';
+    const pct = (totalBytes > 0 ? (primaryBytes / totalBytes) * 100 : 0).toFixed(1) + '%';
+    if ($('overview-archive-zip').style.width !== pct) $('overview-archive-zip').style.width = pct;
   }
   if ($('overview-archive-7z')) {
-    const pct = totalBytes > 0 ? (sevenZBytes / totalBytes) * 100 : 0;
-    $('overview-archive-7z').style.width = pct.toFixed(1) + '%';
+    const pct = (totalBytes > 0 ? (sevenZBytes / totalBytes) * 100 : 0).toFixed(1) + '%';
+    if ($('overview-archive-7z').style.width !== pct) $('overview-archive-7z').style.width = pct;
   }
   const legendBox = $('overview-archive-legend');
   if (legendBox) {
@@ -2304,8 +2522,6 @@ function syncOverviewAppleVisuals() {
   }
 
   // Quick-action status pills (real state cues on wide horizontal cards)
-  const targets = Array.isArray(cfg?.extras?.targets) ? cfg.extras.targets : [];
-  const remotes = Array.isArray(cfg?.extras?.remotes) ? cfg.extras.remotes : [];
   const enabledTargets = targets.filter(t => t.enabled !== false);
   setActionMetaPill(
     'action-badge-deploy',
@@ -2324,11 +2540,14 @@ function syncOverviewAppleVisuals() {
   const targetsSummary = $('overview-targets-summary');
   const targetsBox = $('overview-targets-list');
   if (cfg && targetsSummary && targetsBox) {
-    targetsSummary.textContent = targets.length
-      ? '共 ' + targets.length + ' 个目标，已启用 ' + enabledTargets.length + ' 个'
-      : cfg.backup_configured
-      ? '尚未添加备份投递目标'
-      : '保存备份计划后可添加本机或云盘目标';
+    setText(
+      targetsSummary,
+      targets.length
+        ? '共 ' + targets.length + ' 个目标，已启用 ' + enabledTargets.length + ' 个'
+        : cfg.backup_configured
+        ? '尚未添加备份投递目标'
+        : '保存备份计划后可添加本机或云盘目标'
+    );
     const shown = targets.slice(0, 4).map(target => {
       const remote = remotes.find(r => r.name === target.name);
       const rawType = remote?.type || (target.name === 'local' ? 'local' : '');
@@ -2402,23 +2621,33 @@ function syncOverviewAppleVisuals() {
   if (taskTitleEl && taskBadgeEl) {
     const state = presentationJob?.state || 'idle';
     const hasTask = !!presentationJob?.id || (state && state !== 'idle');
-    taskTitleEl.textContent = hasTask && presentationJob?.title ? presentationJob.title : '当前无后台任务记录';
-    taskBadgeEl.className =
-      'badge' + (state === 'success' ? ' success' : state === 'failed' ? ' failed' : state === 'running' ? ' running' : '');
-    taskBadgeEl.textContent =
-      state === 'running' ? '执行中' : state === 'success' ? '已完成' : state === 'failed' ? '失败' : '空闲';
+    setText(taskTitleEl, hasTask && presentationJob?.title ? presentationJob.title : '当前无后台任务记录');
+    setClassName(
+      taskBadgeEl,
+      'badge' + (state === 'success' ? ' success' : state === 'failed' ? ' failed' : state === 'running' ? ' running' : '')
+    );
+    setText(
+      taskBadgeEl,
+      state === 'running' ? '执行中' : state === 'success' ? '已完成' : state === 'failed' ? '失败' : '空闲'
+    );
   }
 }
 
 async function loadConfig() {
+  const epoch = authEpoch;
+  const seq = ++configLoadSeq;
   try {
     const previousContext = proxyContext(cfg);
-    cfg = await api('config');
+    const nextCfg = await api('config');
+    if (epoch !== authEpoch || seq !== configLoadSeq) return;
+    cfg = nextCfg;
     if (previousContext && previousContext !== proxyContext(cfg)) {
       proxyEnvironment = null;
       proxyLogPreference = '';
       proxyDetectionSequence++;
       proxyDetectionLoading = false;
+      lastAutoProxyTarget = '';
+      panelProxyChecked = false;
     }
     const defaults = { SIGNUPS_ALLOWED: !cfg.configured, INVITATIONS_ALLOWED: true, SENDS_ALLOWED: false };
     for (const key of Object.keys(defaults)) {
@@ -2469,7 +2698,7 @@ async function loadConfig() {
     renderPresentation();
     if (!proxyEnvironment && !proxyDetectionLoading) loadProxyEnvironment();
   } catch (e) {
-    if (isSessionTransition(e)) return;
+    if (isSessionTransition(e) || epoch !== authEpoch || seq !== configLoadSeq) return;
     notice(e.message, true);
   }
 }
@@ -2544,43 +2773,53 @@ function renderFiles(files) {
   syncOverviewAppleVisuals();
 }
 
-async function refreshStatus() {
+async function refreshStatus({ force = false } = {}) {
+  const epoch = authEpoch;
+  const seq = ++statusLoadSeq;
   try {
     const status = await api('status');
-    environment = status;
+    if (epoch !== authEpoch || seq !== statusLoadSeq) return;
+    const sig = JSON.stringify(status);
     lastStatus = Date.now();
+    if (!force && environment && !environment.unknown && sig === lastStatusSig) return;
+    lastStatusSig = sig;
+    environment = status;
     for (const [name, id] of [
       ['vaultwarden', 'vault'],
       ['vaultwarden-backup', 'backup'],
     ]) {
       const row = status.containers.find(r => r.Names === name);
       const active = row && row.State === 'running';
-      $(id + '-state').textContent = !status.available
-        ? status.docker_installed === false
-          ? '环境未就绪'
-          : '状态未知'
-        : !row
-        ? '尚未部署'
-        : active
-        ? '运行中'
-        : '已停止';
+      setText(
+        $(id + '-state'),
+        !status.available
+          ? status.docker_installed === false
+            ? '环境未就绪'
+            : '状态未知'
+          : !row
+          ? '尚未部署'
+          : active
+          ? '运行中'
+          : '已停止'
+      );
       $(id + '-state').classList.toggle('good', !!active);
-      $(id + '-detail').textContent = row ? row.Status : status.message || '完成配置后即可启动';
+      setText($(id + '-detail'), row ? row.Status : status.message || '完成配置后即可启动');
       if (id === 'vault') {
         $('step-deploy').classList.toggle('done', !!active);
-        $('step-deploy').querySelector('b').textContent = active ? '已运行' : '待部署';
-        $('setup-heading').textContent = active ? '你的密码库，正在安心运行。' : '三步，拥有自己的密码库。';
+        setText($('step-deploy').querySelector('b'), active ? '已运行' : '待部署');
+        setText($('setup-heading'), active ? '你的密码库，正在安心运行。' : '三步，拥有自己的密码库。');
       }
     }
-    $('docker-help').hidden = status.available;
+    setHidden($('docker-help'), status.available);
     renderPresentation();
   } catch (e) {
-    if (isSessionTransition(e)) return;
+    if (isSessionTransition(e) || epoch !== authEpoch || seq !== statusLoadSeq) return;
+    lastStatusSig = '';
     environment = { unknown: true, available: false, docker_installed: null, containers: [] };
     for (const id of ['vault', 'backup']) {
-      $(id + '-state').textContent = '状态未知';
+      setText($(id + '-state'), '状态未知');
       $(id + '-state').classList.remove('good');
-      $(id + '-detail').textContent = '暂时无法读取服务状态';
+      setText($(id + '-detail'), '暂时无法读取服务状态');
     }
     renderPresentation();
     notice(e.message, true);
@@ -2615,20 +2854,24 @@ function paintProxyEnvironment() {
   $('detect-proxy').textContent = proxyDetectionLoading ? '正在检测…' : '↻ 重新检测';
   select.replaceChildren(new Option('请选择反代使用的网络', ''));
   for (const [name, proxies] of choices) select.add(new Option(proxies.join('、') + ' · ' + name, name));
-  $('proxy-choice-field').hidden = mode !== 'docker_ext' || !!cfg?.configured || !choices.size;
-  select.disabled = !!cfg?.configured || proxyDetectionLoading;
+  setHidden($('proxy-choice-field'), mode !== 'docker_ext' || !!cfg?.configured || !choices.size);
+  setDisabled(select, !!cfg?.configured || proxyDetectionLoading);
+  const targetSelected = !!form.elements.PROXY_TARGET.value;
+  const networkInvalidForTarget = targetSelected && (!choices.size || !choices.has(network.value));
   if (!cfg?.configured && mode === 'docker_ext' && !proxyNetworkEdited) {
     if (
       !network.value ||
       network.value === 'vaultwarden_net' ||
       Object.values(NEW_PROXY_NETWORKS).includes(network.value) ||
-      network.value === network.dataset.detected
+      network.value === network.dataset.detected ||
+      networkInvalidForTarget
     ) {
       network.value = proxyEnvironment?.complete && choices.size === 1 ? [...choices.keys()][0] : '';
       network.dataset.detected = network.value;
     }
   }
   select.value = choices.has(network.value) ? network.value : '';
+  refreshOpenGlassSelect(select);
   let message = '点击“重新检测”读取服务器反代和网络。';
   if (proxyDetectionLoading) {
     message = '正在检测服务器的反代、Docker 网络和 80 / 443 端口…';
@@ -2660,24 +2903,54 @@ function paintProxyEnvironment() {
   $('proxy-detection-message').textContent = message;
 }
 
+function readSerializedFormMap(id) {
+  try {
+    return new Map(JSON.parse(serializeFormState(id) || '[]'));
+  } catch {
+    return new Map();
+  }
+}
+
+function applyCoreAutoBaseline(beforeMap) {
+  if (!dirty.has('core-form')) {
+    captureFormBaseline('core-form');
+    return;
+  }
+  if (cfg?.configured || proxySourcePreference !== 'auto' || proxyNetworkEdited || !formBaselines.has('core-form')) return;
+  try {
+    const baseMap = new Map(JSON.parse(formBaselines.get('core-form') || '[]'));
+    const currMap = readSerializedFormMap('core-form');
+    for (const key of ['mode', 'PROXY_TARGET', 'network', 'port', 'NPM_ADMIN_PORT', 'NPM_ADMIN_PASSWORD']) {
+      if (beforeMap.get(key) === baseMap.get(key)) {
+        if (currMap.has(key)) baseMap.set(key, currMap.get(key));
+        else baseMap.delete(key);
+      }
+    }
+    formBaselines.set('core-form', JSON.stringify(Array.from(baseMap.entries()).sort((a, b) => a[0].localeCompare(b[0]))));
+    syncFormDirty('core-form');
+  } catch {}
+}
+
 async function loadProxyEnvironment() {
   const epoch = authEpoch;
   const sequence = ++proxyDetectionSequence;
+  const beforeStart = readSerializedFormMap('core-form');
   proxyDetectionLoading = true;
   routeHelp();
-  if (!dirty.has('core-form')) captureFormBaseline('core-form');
+  applyCoreAutoBaseline(beforeStart);
   try {
     const env = await api('proxy/environment');
     if (epoch !== authEpoch || sequence !== proxyDetectionSequence) return;
     proxyEnvironment = env;
   } catch (error) {
-    if (isSessionTransition(error) || epoch !== authEpoch) return;
+    if (isSessionTransition(error) || epoch !== authEpoch || sequence !== proxyDetectionSequence) return;
     proxyEnvironment = { available: false, complete: false, proxies: [], message: '无法完成反代检测，请重试；也可手动填写已确认的网络。' };
   } finally {
     if (epoch === authEpoch && sequence === proxyDetectionSequence) {
+      const beforeFinish = readSerializedFormMap('core-form');
       proxyDetectionLoading = false;
       routeHelp();
-      if (!dirty.has('core-form')) captureFormBaseline('core-form');
+      applyCoreAutoBaseline(beforeFinish);
     }
   }
 }
@@ -2693,6 +2966,7 @@ function syncProxyModes(source, selected) {
     select.replaceChildren(...options.map(([value, label]) => new Option(label, value)));
   }
   select.value = options.some(o => o[0] === selected) ? selected : options[0][0];
+  refreshOpenGlassSelect(select);
   $('proxy-source').disabled = !!cfg?.configured;
   $('proxy-mode-label').textContent = cfg?.configured ? '当前反代配置' : source === 'install' ? '安装的反代' : '已有反代类型';
   $('proxy-mode-help').textContent = cfg?.configured
@@ -2769,6 +3043,7 @@ function paintAutoSetup(choice) {
   $('auto-detect-proxy').disabled = proxyDetectionLoading;
   $('auto-detect-proxy').textContent = proxyDetectionLoading ? '检测中…' : '↻ 重新检测';
   $('refresh-proxy-logs').disabled = proxyDetectionLoading;
+  refreshOpenGlassSelect(source);
   if (!active) return;
   const title = $('proxy-auto-title');
   const reason = $('proxy-auto-reason');
@@ -2781,6 +3056,7 @@ function paintAutoSetup(choice) {
   }
   select.add(new Option('手动填写已有反代 / Docker 网络', '__manual__'));
   select.value = choice.target || '';
+  refreshOpenGlassSelect(select);
   $('auto-proxy-target-field').hidden = choice.state !== 'choose' && !(choice.state === 'existing' && (proxyEnvironment?.proxies?.length || 0) > 1);
   if (proxyDetectionLoading) {
     title.textContent = '正在检测服务器环境…';
@@ -2821,6 +3097,7 @@ function paintProxyLogSources() {
     (sources.length === 1 ? sources[0] : null);
   select.value = target?.id || '';
   select.disabled = proxyDetectionLoading || !sources.length;
+  refreshOpenGlassSelect(select);
   for (const card of document.querySelectorAll('[data-task="proxy-logs"]')) {
     const title = card.querySelector('strong');
     if (title) title.textContent = target ? target.kind + ' 日志' : '反代日志';
@@ -2885,45 +3162,86 @@ function renderManagedProxy() {
       item => item.source === 'docker' && item.name === 'nginx-proxy-manager' && item.running
     );
     renderNpmLink('open-npm', instance);
-    $('managed-proxy-description').textContent = '面板已保存 NPM 管理账号，可按需查看或复制。';
+    const localOnly =
+      Boolean(instance?.admin_local) ||
+      Boolean(proxy.admin_local) ||
+      (typeof instance?.admin_bind === 'string' &&
+        (instance.admin_bind.startsWith('127.') || instance.admin_bind === '::1' || instance.admin_bind === '[::1]'));
+    const adminPort = instance?.admin_port || proxy.admin_port || 8181;
+    setText(
+      $('managed-proxy-description'),
+      localOnly
+        ? '面板已保存 NPM 管理账号，可按需查看或复制。NPM 管理端口默认仅监听本机回环地址（127.0.0.1:' +
+          adminPort +
+          '），如需远程访问请使用 SSH 端口转发或通过 HTTPS 反代访问。'
+        : '面板已保存 NPM 管理账号，可按需查看或复制。'
+    );
   } else if (managed) {
-    $('managed-proxy-description').textContent =
-      'Nginx 与证书续期服务由面板管理；修改域名后保存并应用配置，证书申请失败会恢复之前的 Nginx 配置。';
+    setText(
+      $('managed-proxy-description'),
+      'Nginx 与证书续期服务由面板管理；修改域名后保存并应用配置，证书申请失败会恢复之前的 Nginx 配置。'
+    );
+  }
+}
+
+function prefillExternalNpmEmail() {
+  const form = $('external-npm-form');
+  const email = form?.elements.email;
+  const select = form?.elements.target;
+  const record = cfg?.external_proxy;
+  if (!email || !select || externalNpmEmailTouched || document.activeElement === email || email.value) return;
+  const selectedLabel = select.selectedOptions[0]?.textContent || '';
+  const matchesTarget =
+    (record?.target && record.target === select.value) ||
+    (record?.proxy && selectedLabel && record.proxy === selectedLabel);
+  if (cfg?.configured && record?.email && matchesTarget) {
+    email.value = record.email;
   }
 }
 
 function renderExternalProxyGuide() {
   const core = $('core-form');
-  const mode = core.elements.mode.value;
+  const configured = !!cfg?.configured;
+  const mode = configured ? core.elements.mode.value || cfg?.mode || '' : cfg?.mode || core.elements.mode.value;
   const card = $('external-proxy-card');
   const address = cfg?.core?.DOMAIN || '';
-  $('proxy-current-domain').textContent = address || '尚未配置域名';
+  const corePending = cfg?.application?.core === 'pending';
+  const vaultUrl = parseVaultHttpsUrl(address);
+  setText($('proxy-current-domain'), address || '尚未配置域名');
   const vaultLink = $('open-vault-domain');
-  vaultLink.hidden = !/^https?:\/\//i.test(address);
-  if (!vaultLink.hidden) vaultLink.href = address;
-  else vaultLink.removeAttribute('href');
-  $('proxy-current-route').textContent = !address
+  setHidden(vaultLink, !vaultUrl);
+  if (vaultUrl) {
+    if (vaultLink.href !== vaultUrl.href) vaultLink.href = vaultUrl.href;
+  } else if (vaultLink.hasAttribute('href')) {
+    vaultLink.removeAttribute('href');
+  }
+  const baseRouteText = !address
     ? '在密码库基本信息中设置访问地址。'
     : cfg?.proxy?.managed || mode === 'caddy'
     ? '由面板管理反代与 HTTPS。'
     : mode === 'host_ext'
     ? '使用宿主机反代。'
     : '使用已有容器反代。';
+  setText($('proxy-current-route'), address && corePending ? baseRouteText.replace(/。$/, '') + '（有新配置待应用）。' : baseRouteText);
 
-  const external = mode === 'docker_ext' && !cfg?.proxy?.managed;
-  card.hidden = !external || !['auto', 'manual'].includes(externalProxyMethod);
-  $('external-method-auto').hidden = true;
-  $('external-method-manual').hidden = !external;
+  const external = configured && mode === 'docker_ext' && !cfg?.proxy?.managed;
+  setHidden(card, !external || !['auto', 'manual'].includes(externalProxyMethod));
+  setHidden($('external-method-auto'), true);
+  setHidden($('external-method-manual'), !external);
+  setHidden($('external-npm-empty'), true);
   if (!external) {
     clearPasswordInputs($('external-npm-form'));
     return;
   }
 
-  const target = cfg?.proxy_target || core.elements.PROXY_TARGET.value;
-  const network = core.elements.network.value;
-  const choices = (proxyEnvironment?.proxies || []).filter(
-    p => p.kind === 'Nginx Proxy Manager' && p.running && p.networks?.includes(network) && (!target || p.id === target)
+  const target = cfg?.proxy_target || '';
+  const network = cfg?.network || '';
+  const runningNpmsOnNetwork = (proxyEnvironment?.proxies || []).filter(
+    p => p.kind === 'Nginx Proxy Manager' && p.running && network && p.networks?.includes(network)
   );
+  const exactTargetChoices = target ? runningNpmsOnNetwork.filter(p => p.id === target) : runningNpmsOnNetwork;
+  const targetRecreated = !!target && !exactTargetChoices.length && runningNpmsOnNetwork.length > 0;
+  const choices = exactTargetChoices.length ? exactTargetChoices : runningNpmsOnNetwork;
   const form = $('external-npm-form');
   const select = form.elements.target;
   const previous = select.value;
@@ -2933,47 +3251,82 @@ function renderExternalProxyGuide() {
   if (currentSignature !== nextSignature) {
     select.replaceChildren(...nextOptions.map(([v, label]) => new Option(label, v)));
     if (choices.some(p => p.id === previous)) select.value = previous;
+    refreshOpenGlassSelect(select);
   }
-  $('vault-npm-instance').hidden = choices.length === 1;
+  setHidden($('vault-npm-instance'), choices.length === 1);
 
   const record = cfg?.external_proxy;
-  const automatic = choices.length && externalProxyMethod === 'auto';
-  $('external-npm-auto').hidden = !automatic;
-  $('external-manual-body').hidden = externalProxyMethod !== 'manual';
-  if (record?.recorded && !vaultLink.hidden && record.domain === vaultLink.hostname) {
-    $('proxy-current-route').textContent = 'NPM 站点已配置。';
+  const automatic = choices.length > 0 && externalProxyMethod === 'auto';
+  setHidden($('external-npm-auto'), !automatic);
+  setHidden($('external-manual-body'), externalProxyMethod !== 'manual');
+  const showEmptyAuto = externalProxyMethod === 'auto' && !choices.length;
+  setHidden($('external-npm-empty'), !showEmptyAuto);
+  if (showEmptyAuto) {
+    setText(
+      $('external-npm-empty-message'),
+      target
+        ? '原绑定的 NPM 容器未在运行或已离开网络 ' +
+          (network || '（未设置）') +
+          '（可能已停止或重建）。请确认容器运行后重新检测，或关闭弹窗改用“手动配置”。'
+        : '当前在网络 ' +
+          (network || '（未设置）') +
+          ' 上未检测到运行中的 NPM 容器。请确认容器运行后重新检测，或关闭弹窗改用“手动配置”。'
+    );
   }
-  $('external-method-auto').hidden = !choices.length;
-  $('external-method-auto').disabled = taskRunning || panelUpdating;
-  $('external-manual-description').textContent = choices.length
-    ? '在 NPM 的 Hosts → Proxy Hosts 中点击 Add Proxy Host，按下列参数填写。已有同域名站点时请检查原规则。'
-    : '在现有反代中添加下列域名与转发目标；已有同域名规则时，请先检查原配置。';
-  $('external-manual-ssl').textContent = choices.length
-    ? '开启 Websockets Support。SSL 中选择已有证书或 Request a new SSL Certificate，再开启 Force SSL 和 HTTP/2。申请证书前，将域名解析到本服务器并放行 80 / 443。'
-    : '为站点启用 WebSocket 支持和 HTTPS 证书，将域名解析到本服务器；证书申请方式由现有反代管理。';
+  if (record?.recorded && vaultUrl && record.domain === vaultUrl.hostname) {
+    setText(
+      $('proxy-current-route'),
+      corePending ? 'NPM 站点已配置（主服务有新配置待应用）。' : 'NPM 站点已配置。'
+    );
+  }
+  setHidden($('external-method-auto'), !choices.length);
+  setDisabled($('external-method-auto'), taskRunning || panelUpdating);
+  setText(
+    $('external-manual-description'),
+    choices.length
+      ? '在 NPM 的 Hosts → Proxy Hosts 中点击 Add Proxy Host，按下列参数填写。已有同域名站点时请检查原规则。'
+      : '在现有反代中添加下列域名与转发目标；已有同域名规则时，请先检查原配置。'
+  );
+  setText(
+    $('external-manual-ssl'),
+    choices.length
+      ? '开启 Websockets Support。SSL 中选择已有证书或 Request a new SSL Certificate，再开启 Force SSL 和 HTTP/2。申请证书前，将域名解析到本服务器并放行 80 / 443。'
+      : '为站点启用 WebSocket 支持和 HTTPS 证书，将域名解析到本服务器；证书申请方式由现有反代管理。'
+  );
 
-  if (!form.elements.email.value && cfg?.configured && record?.target === select.value) {
-    form.elements.email.value = record.email || '';
+  let domain = address.trim();
+  if (domain) {
+    try {
+      domain = new URL(domain.includes('://') ? domain : 'https://' + domain).hostname;
+    } catch {
+      domain = '';
+    }
   }
-  let domain = core.elements.DOMAIN.value.trim();
-  try {
-    domain = new URL(domain.includes('://') ? domain : 'https://' + domain).hostname;
-  } catch {
-    domain = '';
-  }
-  $('external-route-domain').value = domain;
-  $('external-route-network').textContent =
-    'Scheme 填 http，Forward Hostname / IP 填 vaultwarden，Forward Port 填 80。NPM 与密码库需处于同一 Docker 网络：' + network + '。';
+  if ($('external-route-domain').value !== domain) $('external-route-domain').value = domain;
+  setText(
+    $('external-route-network'),
+    'Scheme 填 http，Forward Hostname / IP 填 vaultwarden，Forward Port 填 80。NPM 与密码库需处于同一 Docker 网络：' +
+      (network || '尚未设置') +
+      '。' +
+      (corePending ? '（主服务有新配置待应用，请先应用后再验证反代。）' : '')
+  );
   const running = environment?.containers?.some(row => row.Names === 'vaultwarden' && row.State === 'running');
-  form.querySelector('button[type=submit]').disabled =
-    taskRunning || panelUpdating || !cfg?.configured || !running || hasUnsaved('core') || cfg?.application?.core === 'pending';
-  $('external-npm-ready').textContent = !cfg?.configured
-    ? '请先保存主服务配置。'
-    : !running
-    ? '请先启用主服务，再创建反代站点。'
-    : hasUnsaved('core') || cfg?.application?.core === 'pending'
-    ? '请先保存并应用主服务修改。'
-    : '请先将域名解析到服务器。';
+  setDisabled(
+    form.querySelector('button[type=submit]'),
+    taskRunning || panelUpdating || !configured || !running || hasUnsaved('core') || corePending || !choices.length
+  );
+  setText(
+    $('external-npm-ready'),
+    !configured
+      ? '请先保存主服务配置。'
+      : !running
+      ? '请先启用主服务，再创建反代站点。'
+      : hasUnsaved('core') || corePending
+      ? '请先保存并应用主服务修改。'
+      : targetRecreated
+      ? '原绑定的 NPM 容器可能已重建，请确认所选运行中实例后继续。'
+      : '请先将域名解析到服务器。'
+  );
 
   const selected = choices.find(p => p.id === select.value);
   renderNpmLink('external-open-npm', selected);
@@ -2986,13 +3339,31 @@ $('external-npm-form').onsubmit = async event => {
     clearPasswordInputs($('external-npm-form'));
   }
 };
-$('external-npm-form').elements.target.onchange = renderExternalProxyGuide;
+$('external-npm-form').elements.email.addEventListener('input', () => {
+  externalNpmEmailTouched = true;
+});
+$('external-npm-form').elements.target.onchange = () => {
+  externalNpmEmailTouched = false;
+  renderExternalProxyGuide();
+  prefillExternalNpmEmail();
+};
+
+$('edit-vault-domain')?.addEventListener('click', event => {
+  event.preventDefault();
+  location.hash = 'vault';
+  route();
+  const coreForm = $('core-form');
+  revealGroup(coreForm);
+  requestAnimationFrame(() => coreForm?.elements.DOMAIN?.focus());
+});
 
 function openVaultProxy(method, title) {
   externalProxyMethod = method;
+  externalNpmEmailTouched = false;
   $('vault-domain-dialog-title').textContent = title;
   renderManagedProxy();
   renderExternalProxyGuide();
+  if (method === 'auto') prefillExternalNpmEmail();
   openWorkspaceDialog('vault-domain-dialog');
 }
 
@@ -3013,8 +3384,10 @@ function routeHelp() {
       syncProxyModes('existing', choice.mode);
       mode = form.elements.mode.value;
       form.elements.PROXY_TARGET.value = choice.target || '';
+      lastAutoProxyTarget = choice.target || '';
     } else {
       form.elements.mode.replaceChildren(new Option(proxyDetectionLoading ? '正在检测…' : '请先确认服务器环境', ''));
+      refreshOpenGlassSelect(form.elements.mode);
       mode = '';
       form.elements.PROXY_TARGET.value = '';
       $('proxy-source').value = 'auto';
@@ -3024,7 +3397,15 @@ function routeHelp() {
   } else {
     syncProxyModes(proxySource(mode), mode);
     mode = form.elements.mode.value;
-    if (!cfg?.configured) form.elements.PROXY_TARGET.value = '';
+    if (!cfg?.configured) {
+      const recovered =
+        !proxyNetworkEdited && lastAutoProxyTarget
+          ? (proxyEnvironment?.proxies || []).find(
+              p => p.id === lastAutoProxyTarget && p.running && (p.source === 'host' ? 'host_ext' : 'docker_ext') === mode
+            )
+          : null;
+      form.elements.PROXY_TARGET.value = recovered ? recovered.id : '';
+    }
   }
 
   form.elements.mode.required = true;
@@ -3039,6 +3420,11 @@ function routeHelp() {
   $('npm-password-field').hidden = mode !== 'npm';
   form.elements.NPM_ADMIN_PORT.disabled = mode !== 'npm' || !!cfg?.configured;
   form.elements.NPM_ADMIN_PASSWORD.disabled = mode !== 'npm';
+  if (mode !== 'npm') {
+    if (form.elements.NPM_ADMIN_PASSWORD.value) form.elements.NPM_ADMIN_PASSWORD.value = '';
+    resetPasswordVisibility($('npm-password-field'));
+  }
+  form.elements.NPM_ADMIN_PASSWORD.placeholder = cfg?.configured ? '留空保留现有密码' : '留空自动生成随机密码';
   form.elements.SERVER_ADMIN_EMAIL.required = ['npm', 'nginx'].includes(mode);
   $('npm-password-label').textContent = cfg?.configured ? 'NPM 当前管理密码' : 'NPM 管理密码';
   $('npm-password-help').textContent = cfg?.configured
@@ -3096,7 +3482,15 @@ function routeHelp() {
 
 $('proxy-source').onchange = () => {
   proxySourcePreference = $('proxy-source').value;
-  if (proxySourcePreference !== 'auto') syncProxyModes(proxySourcePreference);
+  if (proxySourcePreference === 'auto') {
+    const network = $('core-form').elements.network;
+    proxyNetworkEdited = false;
+    proxyManualNetwork = '';
+    network.value = '';
+    network.dataset.detected = '';
+  } else {
+    syncProxyModes(proxySourcePreference);
+  }
   routeHelp();
   syncFormDirty('core-form');
   if ((proxySourcePreference === 'auto' || !proxyEnvironment) && !proxyDetectionLoading) loadProxyEnvironment();
@@ -3108,6 +3502,7 @@ $('core-form').elements.mode.onchange = () => {
     if (proxySourcePreference === 'install') autoInstallMode = $('core-form').elements.mode.value;
   }
   routeHelp();
+  syncFormDirty('core-form');
   if (!cfg?.configured && !proxyEnvironment && !proxyDetectionLoading) loadProxyEnvironment();
 };
 
@@ -3151,6 +3546,9 @@ $('auto-proxy-target').onchange = () => {
   autoProxyTarget = $('auto-proxy-target').value;
   proxyNetworkEdited = false;
   proxyManualNetwork = '';
+  const network = $('core-form').elements.network;
+  network.value = '';
+  network.dataset.detected = '';
   routeHelp();
   syncFormDirty('core-form');
 };
@@ -3312,28 +3710,37 @@ function renderPanelDomain() {
 }
 
 async function loadSettings() {
+  const epoch = authEpoch;
+  const seq = ++settingsLoadSeq;
   try {
-    settingsSnapshot = await api('settings');
+    const nextSettings = await api('settings');
+    if (epoch !== authEpoch || seq !== settingsLoadSeq) return;
+    settingsSnapshot = nextSettings;
     renderPanelDomain();
     renderPresentation();
     if (location.hash === '#proxy' && !panelProxyChecked) detectPanelProxy();
   } catch (error) {
-    if (!isSessionTransition(error)) notice(error.message, true);
+    if (!isSessionTransition(error) && epoch === authEpoch && seq === settingsLoadSeq) {
+      notice(error.message, true);
+    }
   }
 }
 
 async function detectPanelProxy() {
   if (panelProxyScanning) return;
+  const epoch = authEpoch;
+  const seq = ++panelProxySequence;
   panelProxyScanning = true;
   renderPanelDomain();
   const previous = $('panel-proxy').value;
-  $('panel-proxy-status').textContent = '正在检测宿主机和 Docker 容器…';
-  $('proxy-summary-caption').textContent = '检测中…';
+  setText($('panel-proxy-status'), '正在检测宿主机和 Docker 容器…');
+  setText($('proxy-summary-caption'), '检测中…');
   const list = $('detected-proxies');
   list.replaceChildren();
   list.hidden = true;
   try {
     const result = await api('domain/proxies');
+    if (epoch !== authEpoch || seq !== panelProxySequence) return;
     panelProxyOptions = result.proxies;
     panelProxyChecked = true;
     for (const proxy of result.detected) {
@@ -3357,23 +3764,29 @@ async function detectPanelProxy() {
     const select = $('panel-proxy');
     select.replaceChildren(new Option('请选择用于公网访问的 NPM', ''));
     for (const proxy of panelProxyOptions) select.add(new Option('NPM · ' + proxy.name, proxy.id));
+    const savedProxyName = settingsSnapshot?.panel_route?.proxy;
     select.value = panelProxyOptions.some(proxy => proxy.id === previous)
       ? previous
-      : panelProxyOptions.find(proxy => proxy.managed)?.id || (panelProxyOptions.length === 1 ? panelProxyOptions[0].id : '');
+      : (savedProxyName && panelProxyOptions.find(proxy => proxy.name === savedProxyName)?.id) ||
+        panelProxyOptions.find(proxy => proxy.managed)?.id ||
+        (panelProxyOptions.length === 1 ? panelProxyOptions[0].id : '');
+    refreshOpenGlassSelect(select);
     if (panelEditing && !panelProxyMethod && settingsSnapshot?.panel_route?.proxy) {
       panelProxyMethod = panelProxyOptions.length ? 'auto' : 'manual';
     }
     $('panel-proxy-field').hidden = !panelProxyOptions.length;
     $('panel-proxy-status').textContent = result.message || (result.detected.length ? '已检测到 ' + result.detected.length + ' 个服务。' : '未检测到反代。');
   } catch (error) {
-    if (isSessionTransition(error)) return;
+    if (isSessionTransition(error) || epoch !== authEpoch || seq !== panelProxySequence) return;
     panelProxyOptions = [];
     $('panel-proxy-field').hidden = true;
     $('panel-proxy-status').textContent = error.message;
     $('proxy-summary-caption').textContent = '检测失败';
   } finally {
-    panelProxyScanning = false;
-    renderPanelDomain();
+    if (epoch === authEpoch && seq === panelProxySequence) {
+      panelProxyScanning = false;
+      renderPanelDomain();
+    }
   }
 }
 
@@ -3390,6 +3803,7 @@ $('panel-domain-dialog').addEventListener('close', () => {
 $('vault-domain-dialog').addEventListener('close', () => {
   if ($('vault-domain-dialog').open) return;
   npmCredentialsSequence++;
+  externalNpmEmailTouched = false;
   clearPasswordInputs($('external-npm-form'));
   $('npm-login-password').value = '';
   $('npm-login-password').type = 'password';
@@ -3446,7 +3860,8 @@ $('edit-panel-domain').onclick = () => {
   let initialDomain = '';
   if (address) {
     try {
-      initialDomain = new URL(address).host;
+      const parsed = new URL(address);
+      initialDomain = parsed.port || isIpLiteral(parsed.hostname) ? parsed.origin : parsed.hostname;
     } catch {}
   }
   $('domain').value = initialDomain;
@@ -3470,11 +3885,35 @@ $('panel-proxy').onchange = () => {
 $('domain-form').onsubmit = async event => {
   event.preventDefault();
   if ($('configure-panel-domain').disabled) return;
+  const rawInput = $('domain').value.trim();
+  if (!panelRepair) {
+    const panelHost = normalizeHostForCompare(rawInput);
+    const vaultHost = normalizeHostForCompare(cfg?.core?.DOMAIN);
+    if (panelHost && vaultHost && panelHost === vaultHost) {
+      notice('管理面板域名不能与密码库域名（' + vaultHost + '）相同，请使用独立域名。', true);
+      return;
+    }
+  }
   panelDomainSubmitting = true;
   renderPanelDomain();
   try {
     if (!panelRepair && (panelProxyMethod === 'manual' || !panelProxyOptions.length)) {
-      await api('domain', { origin: $('domain').value.trim(), manual: true });
+      const activeRoute = settingsSnapshot?.panel_route;
+      if (
+        activeRoute?.proxy &&
+        !activeRoute.protected &&
+        !(await confirmDialog(
+          '当前面板已通过 ' +
+            activeRoute.proxy +
+            ' 配置了自动 HTTPS 入口（' +
+            (activeRoute.origin || '') +
+            '）。改为手动保存域名会移除该自动反代关联记录（不会删除 NPM 中的站点），是否继续？',
+          { title: '切换为手动面板域名？', accept: '继续保存' }
+        ))
+      ) {
+        return;
+      }
+      await api('domain', { origin: rawInput, manual: true });
       await loadSettings();
       $('panel-domain-dialog').close();
       notice('域名已保存。配置反代和 HTTPS 后，可打开该地址验证。');
@@ -3483,7 +3922,7 @@ $('domain-form').onsubmit = async event => {
     const job = await api(panelRepair ? 'domain/repair' : 'domain/configure', formValues('domain-form'));
     clearPasswordInputs($('domain-form'));
     trackTask(job);
-    paintTask(job);
+    paintTask(job, { fromStart: true });
     notice(panelRepair ? '正在修复并验证 HTTPS…' : '正在配置面板域名和 HTTPS…', false, { kind: 'loading' });
     await poll();
   } catch (error) {
@@ -3501,10 +3940,19 @@ async function protectPanelPort() {
   notice('正在限制直连并验证 HTTPS…', false, { kind: 'loading' });
   try {
     await api('domain/protect', {});
+    try {
+      sessionStorage.removeItem(PANEL_PROTECT_FAILED_KEY);
+    } catch {}
     await loadSettings();
     notice('公网直连已限制，HTTPS 域名仍可访问。');
   } catch (error) {
-    if (!isSessionTransition(error)) notice('未能限制公网直连：' + error.message, true);
+    if (!isSessionTransition(error)) {
+      const failedOrigin = settingsSnapshot?.panel_route?.origin || location.origin;
+      try {
+        sessionStorage.setItem(PANEL_PROTECT_FAILED_KEY, failedOrigin);
+      } catch {}
+      notice('未能限制公网直连：' + error.message, true);
+    }
   } finally {
     panelPortProtecting = false;
     renderPanelDomain();
@@ -3552,11 +4000,33 @@ for (const [id, section] of [
     savingForms.add(id);
     button.disabled = true;
     try {
-      if (id === 'core-form') normalizeVaultAddress();
+      if (id === 'core-form') {
+        normalizeVaultAddress();
+        const vaultHost = normalizeHostForCompare(form.elements.DOMAIN.value);
+        const panelOrigins = [
+          settingsSnapshot?.panel_route?.origin,
+          ...(Array.isArray(settingsSnapshot?.origins) ? settingsSnapshot.origins : []),
+        ].filter(Boolean);
+        if (vaultHost && panelOrigins.some(origin => normalizeHostForCompare(origin) === vaultHost)) {
+          notice('密码库域名不能与管理面板域名（' + vaultHost + '）相同，请使用独立域名。', true);
+          return;
+        }
+      }
       const wasConfigured = !!cfg?.configured;
+      const submittedSnapshot = serializeFormState(id);
+      const submittedPasswords = new Map(passwordInputs(form).map(input => [input, input.value]));
       const result = await api('config/' + section, formValues(id));
-      dirty.delete(id);
-      clearPasswordInputs(form);
+      if (epoch !== authEpoch) return;
+      if (serializeFormState(id) === submittedSnapshot) {
+        dirty.delete(id);
+        clearPasswordInputs(form);
+      } else {
+        for (const [input, sent] of submittedPasswords) {
+          if (input.isConnected && input.value === sent) input.value = '';
+        }
+        resetPasswordVisibility(form);
+        dirty.add(id);
+      }
       notice(result.message);
       await loadConfig();
       if (id === 'core-form' && !wasConfigured && cfg?.configured && !cfg?.admin_set) {
@@ -3569,7 +4039,10 @@ for (const [id, section] of [
       savingForms.delete(id);
       if (epoch === authEpoch) {
         button.disabled =
-          taskRunning || panelUpdating || ((id === 'permissions-form' || id === 'backup-form') && !cfg?.configured);
+          taskRunning ||
+          panelUpdating ||
+          (['permissions-form', 'backup-form', 'mail-form', 'advanced-form', 'push-form'].includes(id) && !cfg?.configured) ||
+          (id === 'notifications-form' && !cfg?.backup_configured);
         renderPresentation();
       }
     }
@@ -3783,6 +4256,9 @@ function taskOutcome(job) {
   if ((['remote-oauth-complete', 'remote-continue'].includes(action) && job.result?.done) || action === 'restore') {
     $(action === 'restore' ? 'restore-backup-dialog' : 'storage-dialog').close();
   }
+  if (action === 'existing-npm') {
+    $('vault-domain-dialog').close();
+  }
   const messages = {
     deploy: '主服务已启动，配置已应用',
     upgrade: '主服务升级成功',
@@ -3874,8 +4350,9 @@ async function startTask(action, extra = {}) {
   taskStarting = true;
   try {
     const job = await api('task/start', { action, confirmed: true, ...extra });
+    if (WIZARD_ACTIONS.has(action) && job?.id) wizardJobId = job.id;
     trackTask({ ...job, action, context: { name: extra.name, scope: extra.scope, delete_data: extra.delete_data } });
-    paintTask(job);
+    paintTask(job, { fromStart: true });
     if (!['logs', 'backup-logs', 'proxy-logs'].includes(action)) {
       notice(
         {
@@ -4002,11 +4479,17 @@ function renderTokenForm() {
   form.elements.password.placeholder = saved ? '已设置，填写新口令才修改' : '输入新口令';
   form.elements.confirmation.placeholder = saved ? '修改时请再次输入新口令' : '再次输入以确认';
   const button = form.querySelector('button[type=submit]');
-  button.disabled = busy || taskRunning || panelUpdating;
-  button.textContent = busy ? '正在加密保存…' : '加密并保存管理口令';
-  $('token-feedback').textContent =
+  setDisabled(button, busy || taskRunning || panelUpdating || !cfg?.configured);
+  setText(button, busy ? '正在加密保存…' : '加密并保存管理口令');
+  setText(
+    $('token-feedback'),
     tokenState.message ||
-    (saved ? '已设置管理口令。仅保存加密结果，原口令不回显；留空保留，填写新口令可修改。' : '尚未设置管理口令，请填写并保存。');
+      (!cfg?.configured
+        ? '请先保存基本信息，再设置管理口令。'
+        : saved
+        ? '已设置管理口令。仅保存加密结果，原口令不回显；留空保留，填写新口令可修改。'
+        : '尚未设置管理口令，请填写并保存。')
+  );
   $('token-feedback').classList.toggle('error', tokenState.phase === 'failed');
 }
 
@@ -4019,6 +4502,7 @@ $('token-form').onsubmit = async event => {
     renderTokenForm();
   };
   if (tokenStarting || tokenState.phase === 'running') return;
+  if (!cfg?.configured) return feedback('请先保存主服务基本信息，再设置管理口令。', true);
   if (panelUpdating || taskRunning) return feedback('有任务正在执行，请完成后再保存管理口令。', true);
   const password = form.elements.password.value;
   const confirmation = form.elements.confirmation.value;
@@ -4036,6 +4520,7 @@ $('token-form').onsubmit = async event => {
     tokenState.id = job.id;
     syncTokenJob(job);
     trackTask({ ...job, action: 'admin-token' });
+    paintTask(job, { fromStart: true });
     notice('正在加密保存管理口令…', false, { kind: 'loading' });
     await poll();
   } catch (error) {
@@ -4059,37 +4544,73 @@ function plain(s) {
     .join('\n');
 }
 
-function paintTask(job) {
+function jobSignature(job) {
+  if (!job) return '';
+  return JSON.stringify([
+    job.id || '',
+    job.state || '',
+    job.action || '',
+    job.title || '',
+    !!job.cancelled,
+    job.error || '',
+    typeof job.output === 'string' ? job.output.length : 0,
+    job.output || '',
+    job.result === undefined ? null : job.result,
+    !!cfg,
+    !!environment,
+    panelUpdating,
+  ]);
+}
+
+function trackWizardJob(job) {
+  if (!job || !WIZARD_ACTIONS.has(job.action)) return;
+  if (job.result?.done || job.result?.wizard_cancelled || job.cancelled) {
+    wizardJobId = '';
+  } else if (job.id && (job.state === 'running' || job.result?.question || job.result?.browser_oauth)) {
+    wizardJobId = job.id;
+  }
+}
+
+function paintTask(job, { fromStart = false } = {}) {
+  if (fromStart) taskPollSeq++;
+  lastPaintedJobSig = jobSignature(job);
   syncTokenJob(job);
+  trackWizardJob(job);
   presentationJob = job;
   taskRunning = job.state === 'running';
   currentTask = job.id;
-  $('task-title').textContent = job.title;
-  $('task-badge').textContent = job.cancelled
-    ? job.state === 'running'
-      ? '正在取消'
-      : '已取消'
-    : { idle: '等待操作', running: '执行中', success: '已完成', failed: '执行失败' }[job.state] || job.state;
-  $('task-badge').className = 'badge ' + (job.cancelled ? 'info' : job.state);
-  $('task-spinner').hidden = !taskRunning;
+  setText($('task-title'), job.title);
+  setText(
+    $('task-badge'),
+    job.cancelled
+      ? job.state === 'running'
+        ? '正在取消'
+        : '已取消'
+      : { idle: '等待操作', running: '执行中', success: '已完成', failed: '执行失败' }[job.state] || job.state
+  );
+  setClassName($('task-badge'), 'badge ' + (job.cancelled ? 'info' : job.state));
+  setHidden($('task-spinner'), !taskRunning);
   const topbarPill = $('topbar-task-pill');
   if (topbarPill) {
-    topbarPill.hidden = !taskRunning;
-    $('topbar-task-label').textContent = job.title || '任务执行中';
+    setHidden(topbarPill, !taskRunning);
+    setText($('topbar-task-label'), job.title || '任务执行中');
   }
-  $('task-description').textContent = job.cancelled
-    ? '存储配置已结束，可重新开始或更新面板。'
-    : taskRunning
-    ? '任务在后台执行。镜像下载可能需要几分钟，请耐心等待。'
-    : job.state === 'success'
-    ? '操作已完成。配置和服务状态已刷新。'
-    : job.state === 'failed'
-    ? '请根据下面的错误处理后重试。'
-    : '从配置页面或概览发起操作。';
+  setText(
+    $('task-description'),
+    job.cancelled
+      ? '存储配置已结束，可重新开始或更新面板。'
+      : taskRunning
+      ? '任务在后台执行。镜像下载可能需要几分钟，请耐心等待。'
+      : job.state === 'success'
+      ? '操作已完成。配置和服务状态已刷新。'
+      : job.state === 'failed'
+      ? '请根据下面的错误处理后重试。'
+      : '从配置页面或概览发起操作。'
+  );
   const nextTaskOutput = plain(job.output || '暂无输出');
-  if ($('task-output').textContent !== nextTaskOutput) $('task-output').textContent = nextTaskOutput;
-  $('task-error').hidden = !job.error || !!job.cancelled;
-  $('task-error').textContent = job.error || '';
+  setText($('task-output'), nextTaskOutput);
+  setHidden($('task-error'), !job.error || !!job.cancelled);
+  setText($('task-error'), job.error || '');
   const shouldAutoOpen =
     job.state === 'failed' ||
     ['logs', 'backup-logs', 'proxy-logs', 'info', 'doctor', 'backup-diagnose'].includes(job.action);
@@ -4098,7 +4619,10 @@ function paintTask(job) {
     lastAutoOpenedTaskKey = autoOpenKey;
     $('task-details').open = true;
   }
-  document.querySelectorAll('[data-task]').forEach(b => (b.disabled = taskRunning || panelUpdating || !cfg || !environment));
+  document.querySelectorAll('[data-task]').forEach(b => {
+    if (b.dataset.navRepurposed === 'true') return;
+    setDisabled(b, taskRunning || panelUpdating || !cfg || !environment);
+  });
   renderPresentation();
   syncVersionPopover();
 }
@@ -4106,22 +4630,59 @@ function paintTask(job) {
 async function poll() {
   if (refreshing || !csrf) return;
   const epoch = authEpoch;
+  const pollSeq = ++taskPollSeq;
   refreshing = true;
   try {
     const job = await api('task');
-    paintTask(job);
-    if (job.result) renderResult(job);
+    if (epoch !== authEpoch || pollSeq !== taskPollSeq) return;
+    const nextJobSig = jobSignature(job);
+    if (nextJobSig !== lastPaintedJobSig) {
+      paintTask(job);
+    } else {
+      syncTokenJob(job);
+      trackWizardJob(job);
+      presentationJob = job;
+      taskRunning = job.state === 'running';
+      currentTask = job.id;
+    }
+    if (job.result) {
+      const nextResultSig = JSON.stringify([job.id || '', job.result]);
+      if (nextResultSig !== lastRenderedResultSig) {
+        renderResult(job);
+      }
+    }
     if (Date.now() - lastStatus > 15000) await refreshStatus();
-    if (epoch !== authEpoch) return;
+    if (epoch !== authEpoch || pollSeq !== taskPollSeq) return;
     if (job.id && job.state !== 'running' && finishedTask !== job.id) {
       finishedTask = job.id;
-      await Promise.all([loadConfig(), refreshStatus()]);
+      const invalidateProxy = ['deploy', 'upgrade', 'stop', 'remove-services', 'install-docker'].includes(job.action);
+      if (invalidateProxy) {
+        proxyEnvironment = null;
+        proxyDetectionSequence++;
+        proxyDetectionLoading = false;
+        panelProxyChecked = false;
+        panelProxySequence++;
+        panelProxyScanning = false;
+      }
+      const refreshes = [loadConfig(), refreshStatus()];
+      if (['panel-domain', 'panel-domain-repair', 'remove-services'].includes(job.action)) {
+        refreshes.push(loadSettings());
+      }
+      await Promise.all(refreshes);
+      if (epoch !== authEpoch) return;
+      if (
+        invalidateProxy &&
+        !panelProxyChecked &&
+        (location.hash === '#proxy' || $('panel-domain-dialog')?.open || $('vault-domain-dialog')?.open)
+      ) {
+        detectPanelProxy();
+      }
     }
-    if (epoch !== authEpoch) return;
+    if (epoch !== authEpoch || pollSeq !== taskPollSeq) return;
     if (job.state !== 'running') taskOutcome(job);
     if ($('advanced')?.open || consoleRunning) await pollConsole();
   } catch (e) {
-    if (isSessionTransition(e)) return;
+    if (isSessionTransition(e) || epoch !== authEpoch || pollSeq !== taskPollSeq) return;
     if (!panelUpdating) notice(e.message, true);
   } finally {
     if (epoch === authEpoch) refreshing = false;
@@ -4130,7 +4691,7 @@ async function poll() {
 
 $('refresh').onclick = async () => {
   const epoch = authEpoch;
-  await Promise.all([loadConfig(), refreshStatus(), poll()]);
+  await Promise.all([loadConfig(), refreshStatus({ force: true }), loadSettings(), poll()]);
   if (epoch !== authEpoch) return;
   notice('状态已刷新，未保存的表单已保留。');
 };
@@ -4153,17 +4714,22 @@ async function pollConsole() {
     raw = (raw + state.output).slice(-524288);
     cursor = state.cursor;
     generation = state.generation;
+    const wasRunning = consoleRunning;
     consoleRunning = state.running;
     lastConsoleEcho = !!state.echo;
     const nextOutput = plain(raw) || '高级控制台尚未启动';
     if ($('output').textContent !== nextOutput) $('output').textContent = nextOutput;
-    $('console-status').textContent = consoleRunning ? '运行中' : '未运行';
-    $('terminal-input').disabled = !consoleRunning;
-    $('send').disabled = !consoleRunning;
-    if ($('enter')) $('enter').disabled = !consoleRunning;
-    if ($('interrupt')) $('interrupt').disabled = !consoleRunning;
-    $('terminal-input').type = !lastConsoleEcho || hiddenInput ? 'password' : 'text';
-    if ($('follow').checked) $('output').scrollTop = $('output').scrollHeight;
+    setText($('console-status'), consoleRunning ? '运行中' : '未运行');
+    setDisabled($('terminal-input'), !consoleRunning);
+    setDisabled($('send'), !consoleRunning);
+    setDisabled($('enter'), !consoleRunning);
+    setDisabled($('interrupt'), !consoleRunning);
+    const nextInputType = !lastConsoleEcho || hiddenInput ? 'password' : 'text';
+    if ($('terminal-input').type !== nextInputType) $('terminal-input').type = nextInputType;
+    if ($('follow').checked && state.output) $('output').scrollTop = $('output').scrollHeight;
+    if (wasRunning && !consoleRunning) {
+      Promise.all([loadConfig(), refreshStatus({ force: true }), loadSettings()]).catch(() => {});
+    }
   })();
   try {
     await consolePollPromise;
@@ -4205,7 +4771,7 @@ if ($('advanced')) {
     try {
       await api('terminal/stop', {});
       await pollConsole();
-      await refreshStatus();
+      await Promise.all([loadConfig(), refreshStatus({ force: true }), loadSettings()]);
     } catch (e) {
       if (!isSessionTransition(e)) notice(e.message, true);
     }
@@ -4385,11 +4951,17 @@ function clearStorageDraft() {
   storageDraftGeneration++;
   storageDraftBaseline = null;
   storageSubmittedDraft = null;
+  wizardEditingName = '';
+  dirty.delete('preset-form');
+  dirty.delete('wizard-start-form');
 }
 
 function resetLocalStorageWizard({ clearDraft = false } = {}) {
   wizardId = '';
+  wizardJobId = '';
+  wizardEditingName = '';
   browserOAuthWizard = '';
+  dirty.delete('wizard-start-form');
   if ($('wizard-question-form')) $('wizard-question-form').hidden = true;
   if ($('wizard-question')) $('wizard-question').replaceChildren();
   if ($('wizard-next')) $('wizard-next').hidden = false;
@@ -4470,6 +5042,8 @@ async function prefillPresetForm(remote) {
   } else if (presetId === 's3') {
     values.no_check_bucket = String(fields.no_check_bucket || '').toLowerCase() === 'true';
   }
+  wizardEditingName = '';
+  dirty.delete('wizard-start-form');
   $('storage-dialog-title').textContent = '编辑存储 · ' + remote.name;
   form.elements.original_name.value = remote.name;
   form.elements.name.value = remote.name;
@@ -4562,51 +5136,80 @@ function reflectStorageEditor(method) {
   const kind = wizard ? form.elements.type.value : form.elements.preset.value;
   const value = (wizard ? 'w:' : 'p:') + kind;
   ensureStorageType(value, BASE_CLOUD_TYPES.find(item => item.name === kind)?.description || kind);
-  $('storage-type').value = value;
-  $('storage-type').disabled = taskRunning || panelUpdating || !!wizardId || !!$('preset-form').elements.original_name.value;
-  $('storage-profile-name').value = form.elements.name.value;
-  $('storage-type-note').hidden = !wizard || !BASE_CLOUD_TYPES.some(item => item.name === kind);
-  $('storage-type-note').textContent = '通过浏览器授权连接，无需在面板填写云盘密码。';
-  if (wizard) form.querySelector('button.primary').textContent = BASE_CLOUD_TYPES.some(item => item.name === kind) ? '连接并授权' : '开始配置';
+  if ($('storage-type').value !== value) $('storage-type').value = value;
+  const locked =
+    taskRunning || panelUpdating || !!wizardId || !!$('preset-form').elements.original_name.value || !!wizardEditingName;
+  setDisabled($('storage-type'), locked);
+  if (locked && activeGlassSelect === $('storage-type')) closeGlassSelect();
+  if ($('storage-profile-name').value !== form.elements.name.value) $('storage-profile-name').value = form.elements.name.value;
+  setHidden($('storage-type-note'), !wizard || !BASE_CLOUD_TYPES.some(item => item.name === kind));
+  setText($('storage-type-note'), '通过浏览器授权连接，无需在面板填写云盘密码。');
+  if (wizard) setText(form.querySelector('button.primary'), BASE_CLOUD_TYPES.some(item => item.name === kind) ? '连接并授权' : '开始配置');
 }
 
 function showStorageMethod(method) {
   const common = method !== 'wizard';
-  $('preset-form').hidden = !common;
-  $('storage-wizard').hidden = common;
+  setHidden($('preset-form'), !common);
+  setHidden($('storage-wizard'), common);
   reflectStorageEditor(common ? 'preset' : 'wizard');
 }
 
 $('storage-type').onchange = () => {
   const value = $('storage-type').value;
   const name = $('storage-profile-name').value;
+  const isNew = !$('preset-form').elements.original_name.value && !wizardEditingName;
   if (value.startsWith('p:')) {
     const form = $('preset-form');
-    form.elements.name.value = name;
+    const prevSetTarget = form.elements.set_target.checked;
     form.elements.preset.value = value.slice(2);
     renderPresetFields(value.slice(2));
-    showStorageMethod('preset');
-  } else {
+    dirty.delete('wizard-start-form');
+    if (isNew) {
+      form.elements.name.value = '';
+      form.elements.set_target.checked = true;
+      showStorageMethod('preset');
+      captureFormBaseline('preset-form');
+      markStorageDraftBaseline({ emptyName: true });
+      form.elements.name.value = name;
+      $('storage-profile-name').value = name;
+      form.elements.set_target.checked = prevSetTarget;
+      syncFormDirty('preset-form');
+    } else {
+      form.elements.name.value = name;
+      showStorageMethod('preset');
+    }
+  } else if (value.startsWith('w:')) {
     const form = $('wizard-start-form');
     const kind = value.slice(2);
-    form.elements.name.value = name;
+    const prevDir = form.elements.directory.value;
+    const prevDefaultDir = form.elements.directory.dataset.defaultDirectory ?? '';
+    const dirWasEdited = prevDir !== prevDefaultDir;
+    const prevSetTarget = form.elements.set_target.checked;
     if (!Array.from(form.elements.type.options).some(option => option.value === kind)) {
       form.elements.type.add(new Option(kind, kind));
     }
     form.elements.type.value = kind;
-    form.elements.guided.checked = BASE_CLOUD_TYPES.some(item => item.name === kind);
-    syncWizardDirectory();
-    showStorageMethod('wizard');
-  }
-  if (!$('preset-form').elements.original_name.value) {
-    const activeFormId = value.startsWith('p:') ? 'preset-form' : 'wizard-start-form';
-    const activeForm = $(activeFormId);
-    const savedName = activeForm.elements.name.value;
-    activeForm.elements.name.value = '';
-    captureFormBaseline(activeFormId);
-    activeForm.elements.name.value = savedName;
-    if (savedName) syncFormDirty(activeFormId);
-    markStorageDraftBaseline({ emptyName: true });
+    const defaultGuided = BASE_CLOUD_TYPES.some(item => item.name === kind);
+    dirty.delete('preset-form');
+    if (isNew) {
+      form.elements.name.value = '';
+      form.elements.set_target.checked = true;
+      form.elements.guided.checked = defaultGuided;
+      syncWizardDirectory(true);
+      showStorageMethod('wizard');
+      captureFormBaseline('wizard-start-form');
+      markStorageDraftBaseline({ emptyName: true });
+      form.elements.name.value = name;
+      $('storage-profile-name').value = name;
+      if (dirWasEdited) form.elements.directory.value = prevDir;
+      form.elements.set_target.checked = prevSetTarget;
+      syncFormDirty('wizard-start-form');
+    } else {
+      form.elements.name.value = name;
+      form.elements.guided.checked = defaultGuided;
+      syncWizardDirectory();
+      showStorageMethod('wizard');
+    }
   }
 };
 
@@ -4633,9 +5236,12 @@ $('new-storage').onclick = async () => {
     if (!$('storage-dialog').open) openWorkspaceDialog('storage-dialog');
     return;
   }
+  wizardEditingName = '';
   $('storage-dialog-title').textContent = '新增存储';
+  $('wizard-start-form').elements.name.value = '';
   syncWizardDirectory(true);
   $('wizard-start-form').elements.set_target.checked = true;
+  captureFormBaseline('wizard-start-form');
   initPresetForm();
   const form = $('preset-form');
   form.elements.original_name.value = '';
@@ -4643,6 +5249,8 @@ $('new-storage').onclick = async () => {
   renderPresetFields(form.elements.preset.value);
   form.elements.set_target.checked = true;
   captureFormBaseline('preset-form');
+  dirty.delete('preset-form');
+  dirty.delete('wizard-start-form');
   showStorageMethod('preset');
   $('storage-type').value = '';
   $('preset-form').hidden = true;
@@ -4715,6 +5323,7 @@ function refreshRemoteBrowser(extra) {
     select.add(new Option(remote.name + ' · ' + (remote.fields?.provider === 'Cloudflare' ? 'R2' : remote.type), remote.name));
   }
   if (Array.from(select.options).some(option => option.value === previous)) select.value = previous;
+  refreshOpenGlassSelect(select);
   if (previous !== select.value) clearRemoteFiles();
   syncRemoteDirectory(previous !== select.value);
 }
@@ -4737,10 +5346,11 @@ function openRemoteBrowser(name, directory = null) {
   syncRemoteDirectory(true);
   if (directory !== null) form.elements.directory.value = directory;
   $('remote-files-dialog-title').textContent = name + ' · 备份文件';
-  remoteDirectoryLabel(form.elements.directory.value);
-  toggleRemoteDirectory(!form.elements.directory.value);
+  const trimmedDir = form.elements.directory.value.trim();
+  remoteDirectoryLabel(trimmedDir);
+  toggleRemoteDirectory(!trimmedDir);
   openWorkspaceDialog('remote-files-dialog');
-  if (form.elements.directory.value.trim()) {
+  if (trimmedDir) {
     form.requestSubmit();
   } else {
     remoteBrowserState('先设置此存储的备份目录，再读取文件。');
@@ -4795,8 +5405,13 @@ addEventListener('resize', () => closeStorageMenus());
 addEventListener(
   'scroll',
   event => {
-    if (event.target instanceof Element && event.target.closest('.storage-menu')) return;
-    closeStorageMenus();
+    const target = event.target;
+    if (target instanceof Element && target.closest('.storage-menu')) return;
+    for (const more of document.querySelectorAll('.storage-more[open]')) {
+      if (target === document || (target instanceof Node && target.contains(more))) {
+        more.open = false;
+      }
+    }
   },
   { capture: true, passive: true }
 );
@@ -4858,6 +5473,8 @@ function renderStorageList(extra) {
         return;
       }
       $('wizard-question-form').hidden = true;
+      wizardEditingName = remote.name;
+      dirty.delete('preset-form');
       $('storage-dialog-title').textContent = '编辑存储 · ' + remote.name;
       $('preset-form').elements.original_name.value = '';
       const form = $('wizard-start-form');
@@ -4867,6 +5484,7 @@ function renderStorageList(extra) {
       }
       form.elements.type.value = remote.type;
       syncWizardDirectory(true, remote);
+      captureFormBaseline('wizard-start-form');
       showStorageMethod('wizard');
       markStorageDraftBaseline();
       openWorkspaceDialog('storage-dialog');
@@ -5065,7 +5683,10 @@ function renderTargetList(extra) {
       if (!(await confirmDialog('移除 ' + target.name + ' 的这个备份目标？已有备份文件会保留。', { title: '移除备份目标', accept: '移除目标', danger: true }))) {
         return;
       }
-      startTask('backup-target-save', { targets: rows.filter(item => item !== target) });
+      const freshTargets = (cfg?.extras?.targets || []).filter(item =>
+        target.id ? item.id !== target.id : !(item.name === target.name && item.directory === target.directory)
+      );
+      startTask('backup-target-save', { targets: freshTargets });
     };
     actions.append(toggle, edit, remove);
     row.append(copy, actions);
@@ -5155,6 +5776,7 @@ function renderExtras(config) {
     restoreSelect.add(new Option(file.name + ' · ' + formatSize(file.size), file.name));
   }
   if (Array.from(restoreSelect.options).some(o => o.value === current)) restoreSelect.value = current;
+  refreshOpenGlassSelect(restoreSelect);
   initPresetForm();
 }
 
@@ -5204,14 +5826,15 @@ function storageWizardRunning() {
 }
 
 async function cancelStorageWizard() {
-  if (!currentTask) {
+  const targetJobId = wizardJobId || (WIZARD_ACTIONS.has(presentationJob?.action) ? currentTask : '');
+  if (!targetJobId) {
     resetLocalStorageWizard({ clearDraft: true });
     renderPresentation();
     notice('原存储配置向导已结束，已重置为可重新配置状态。', false, { kind: 'info' });
     return true;
   }
   try {
-    const result = await api('storage/wizard/cancel', { job_id: currentTask });
+    const result = await api('storage/wizard/cancel', { job_id: targetJobId });
     resetLocalStorageWizard({ clearDraft: true });
     notice(result.message, false, { kind: 'info' });
     await poll();
@@ -5236,7 +5859,15 @@ $('cancel-storage-for-update').onclick = cancelStorageWizard;
 
 $('wizard-question-form').onsubmit = async event => {
   event.preventDefault();
-  if (browserOAuthWizard) return submitBrowserOAuth();
+  if (browserOAuthWizard) {
+    if (document.activeElement?.closest('.oauth-manual')) {
+      const manualInput = $('wizard-answer');
+      if (!manualInput?.value) return notice('请先填写授权结果。', true);
+      if (await startTask('remote-continue', { wizard_id: wizardId, answer: manualInput.value })) manualInput.value = '';
+      return;
+    }
+    return submitBrowserOAuth();
+  }
   const input = $('wizard-answer');
   const value = input.value;
   if (input.tagName === 'SELECT' && !value) return notice('请先选择一个选项。', true);
@@ -5252,6 +5883,16 @@ $('preset-form').onsubmit = async event => {
   event.preventDefault();
   if (!$('storage-profile-name').reportValidity()) return;
   const values = formValues('preset-form');
+  if (
+    !values.original_name &&
+    (cfg?.extras?.remotes || []).some(r => r.name === values.name) &&
+    !(await confirmDialog(
+      '已存在同名远程存储「' + values.name + '」，继续保存会覆盖其连接配置' + (values.set_target ? '及对应备份目标目录' : '') + '。',
+      { title: '覆盖已有存储？', accept: '覆盖保存' }
+    ))
+  ) {
+    return;
+  }
   presetSubmitted = JSON.stringify(values);
   storageSubmittedDraft = storageDraftSnapshot();
   storageSubmittedGeneration = storageDraftGeneration;
@@ -5371,6 +6012,13 @@ function renderBrowserOAuth(result) {
     if (!input.value) return notice('请先填写授权结果。', true);
     if (await startTask('remote-continue', { wizard_id: wizardId, answer: input.value })) input.value = '';
   };
+  input.onkeydown = event => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      submit.click();
+    }
+  };
   manual.append(summary, input, submit);
   box.append(manual);
 
@@ -5402,8 +6050,10 @@ function normalizeRemoteDir(value) {
 }
 
 function renderResult(job) {
-  if (resultSeen === job.id) return;
+  const sig = JSON.stringify([job.id || '', job.result]);
+  if (resultSeen === job.id && lastRenderedResultSig === sig) return;
   resultSeen = job.id;
+  lastRenderedResultSig = sig;
   const result = job.result;
   if (result.wizard_cancelled) {
     resetLocalStorageWizard();
@@ -5431,6 +6081,7 @@ function renderResult(job) {
     select.replaceChildren();
     for (const p of result.providers) select.add(new Option(p.description + ' (' + p.name + ')', p.name));
     select.value = old;
+    refreshOpenGlassSelect(select);
     revealCurrentGroup($('wizard-start-form'));
     notice('全部存储类型已加载。');
   }
@@ -5602,7 +6253,7 @@ $('remote-change-directory').onclick = () => {
 };
 $('remote-refresh').onclick = () => {
   const form = $('remote-browse-form');
-  if (!form.elements.directory.value) {
+  if (!form.elements.directory.value.trim()) {
     toggleRemoteDirectory(true);
     form.elements.directory.focus();
     return;
@@ -5781,7 +6432,7 @@ if ($('feature-map')) {
     const number = document.createElement('b');
     number.textContent = String(id).padStart(2, '0');
     button.append(number, document.createTextNode(label));
-    button.onclick = () => (target in PAGE_NAMES ? (location.hash = target) : startTask(target));
+    button.onclick = () => (Object.hasOwn(PAGE_NAMES, target) ? (location.hash = target) : startTask(target));
     $('feature-map').append(button);
   }
 }
@@ -5813,6 +6464,7 @@ function renderEnvironmentEditors(catalog) {
       if (previousCategory && categories.includes(previousCategory)) {
         categorySelect.value = previousCategory;
       }
+      refreshOpenGlassSelect(categorySelect);
     }
 
     for (const spec of state.specs.values()) {
@@ -5890,6 +6542,7 @@ function updateEnvironmentPicker(scope) {
     select.add(new Option(spec.key + ' · ' + (spec.editable ? spec.label : spec.location), spec.key));
   }
   if (Array.from(select.options).some(option => option.value === previous)) select.value = previous;
+  refreshOpenGlassSelect(select);
   updateEnvironmentSelection(scope);
   form.querySelector('.env-empty').hidden = state.rows.size > 0;
 }
@@ -6020,9 +6673,20 @@ for (const scope of ['core', 'backup']) {
     savingForms.add(formId);
     button.disabled = true;
     try {
+      const submittedEnvSig = serializeEnvironmentState(scope);
+      const submittedPasswords = new Map(passwordInputs(form).map(input => [input, input.value]));
       const result = await api('config/' + scope + '-env', { values, remove: [...state.removed] });
-      dirty.delete(formId);
-      clearPasswordInputs(form);
+      if (epoch !== authEpoch) return;
+      if (serializeEnvironmentState(scope) === submittedEnvSig) {
+        dirty.delete(formId);
+        clearPasswordInputs(form);
+      } else {
+        for (const [input, sent] of submittedPasswords) {
+          if (input.isConnected && input.value === sent) input.value = '';
+        }
+        resetPasswordVisibility(form);
+        dirty.add(formId);
+      }
       notice(result.message);
       await loadConfig();
     } catch (error) {
@@ -6100,22 +6764,25 @@ function applyPresentation(bar, scope, row) {
     return;
   }
 
-  bar.hidden = false;
-  bar.querySelector('strong').textContent = title;
-  bar.querySelector('p').textContent = description;
+  setHidden(bar, false);
+  setText(bar.querySelector('strong'), title);
+  setText(bar.querySelector('p'), description);
   const button = bar.dataset.actionButton ? $(bar.dataset.actionButton) : bar.querySelector('button');
-  button.textContent = label;
+  setText(button, label);
 
   if (scope === 'backup' && (!cfg.configured || !cfg.admin_set)) {
-    bar.querySelector('strong').textContent = '请先完成主服务配置';
-    bar.querySelector('p').textContent = '备份依赖密码库。请先保存主服务配置并设置管理口令。';
-    button.textContent = '配置主服务';
-    button.disabled = taskRunning;
+    setText(bar.querySelector('strong'), '请先完成主服务配置');
+    setText(bar.querySelector('p'), '备份依赖密码库。请先保存主服务配置并设置管理口令。');
+    setText(button, '配置主服务');
+    button.dataset.navRepurposed = 'true';
+    setDisabled(button, false);
+    if (button.title) button.title = '';
     button.onclick = () => {
       location.hash = 'vault';
     };
     return;
   }
+  delete button.dataset.navRepurposed;
   if (
     scope === 'backup' &&
     !active &&
@@ -6123,16 +6790,18 @@ function applyPresentation(bar, scope, row) {
     environment?.available &&
     !environment.containers.some(item => item.Names === 'vaultwarden' && item.State === 'running')
   ) {
-    bar.querySelector('p').textContent = '启用备份时将先启动密码库主服务，再启动备份服务。';
+    setText(bar.querySelector('p'), '启用备份时将先启动密码库主服务，再启动备份服务。');
   }
-  button.disabled = taskRunning || unsaved || (!needsToken && (!environment?.available || environment?.unknown));
-  button.title = button.disabled
+  const btnDisabled = taskRunning || unsaved || (!needsToken && (!environment?.available || environment?.unknown));
+  setDisabled(button, btnDisabled);
+  const nextTitle = btnDisabled
     ? unsaved
       ? '请先保存修改'
       : taskRunning
       ? '已有任务正在执行'
       : '请先确认 Docker 和服务状态'
     : '';
+  if (button.title !== nextTitle) button.title = nextTitle;
   button.onclick = needsToken
     ? () => {
         revealGroup($('token-form'));
@@ -6143,38 +6812,48 @@ function applyPresentation(bar, scope, row) {
 
 function renderPresentation() {
   const pushEnabled = $('push-form').elements.enabled.checked;
-  $('push-credentials').hidden = !pushEnabled;
-  $('push-form').elements.enabled.setAttribute('aria-expanded', String(pushEnabled));
-  for (const el of $('push-credentials').querySelectorAll('input,select,textarea')) el.disabled = !pushEnabled;
+  setHidden($('push-credentials'), !pushEnabled);
+  setAttr($('push-form').elements.enabled, 'aria-expanded', String(pushEnabled));
+  for (const el of $('push-credentials').querySelectorAll('input,select,textarea')) setDisabled(el, !pushEnabled);
 
   const zipEnabled = $('backup-form').elements.ZIP_ENABLE.checked;
-  $('backup-zip-fields').hidden = !zipEnabled;
-  $('backup-password-field').hidden = !zipEnabled;
-  $('backup-form').elements.ZIP_ENABLE.setAttribute('aria-expanded', String(zipEnabled));
+  setHidden($('backup-zip-fields'), !zipEnabled);
+  setHidden($('backup-password-field'), !zipEnabled);
+  setAttr($('backup-form').elements.ZIP_ENABLE, 'aria-expanded', String(zipEnabled));
+  for (const el of $('backup-zip-fields').querySelectorAll('input,select,textarea')) setDisabled(el, !zipEnabled);
 
   const notifyEnabled = $('notifications-form').elements.MAIL_SMTP_ENABLE.checked;
-  $('notifications-fields').hidden = !notifyEnabled;
-  $('notifications-form').elements.MAIL_SMTP_ENABLE.setAttribute('aria-expanded', String(notifyEnabled));
-  for (const el of $('notifications-fields').querySelectorAll('input,select,textarea')) el.disabled = !notifyEnabled;
+  setHidden($('notifications-fields'), !notifyEnabled);
+  setAttr($('notifications-form').elements.MAIL_SMTP_ENABLE, 'aria-expanded', String(notifyEnabled));
+  for (const el of $('notifications-fields').querySelectorAll('input,select,textarea')) setDisabled(el, !notifyEnabled);
 
-  $('storage-type').disabled = taskRunning || panelUpdating || !!wizardId || !!$('preset-form').elements.original_name.value;
-  $('storage-profile-name').disabled = taskRunning || panelUpdating || !!wizardId;
-  $('cancel-storage-wizard').hidden = !storageWizardRunning() && !wizardId;
+  const storageTypeEl = $('storage-type');
+  const storageTypeDisabled =
+    taskRunning || panelUpdating || !!wizardId || !!$('preset-form').elements.original_name.value || !!wizardEditingName;
+  setDisabled(storageTypeEl, storageTypeDisabled);
+  if (storageTypeDisabled && activeGlassSelect === storageTypeEl) closeGlassSelect();
+  setDisabled($('storage-profile-name'), taskRunning || panelUpdating || !!wizardId);
+  setHidden($('cancel-storage-wizard'), !storageWizardRunning() && !wizardId);
   for (const control of $('wizard-start-form').querySelectorAll('input,select,button')) {
-    control.disabled = taskRunning || panelUpdating || !!wizardId;
+    setDisabled(control, taskRunning || panelUpdating || !!wizardId);
   }
-  $('cancel-storage-wizard').disabled = panelUpdating;
+  setDisabled($('cancel-storage-wizard'), panelUpdating);
   for (const control of $('wizard-question-form').querySelectorAll('input,select,button')) {
-    control.disabled = taskRunning || panelUpdating || (control.id === 'wizard-answer' && control.dataset.fixed === 'true');
+    setDisabled(control, taskRunning || panelUpdating || (control.id === 'wizard-answer' && control.dataset.fixed === 'true'));
   }
 
   const targetSubmit = $('target-editor-form')?.querySelector('button[type=submit]');
-  if (targetSubmit) targetSubmit.disabled = taskRunning || panelUpdating || taskStarting;
+  setDisabled(targetSubmit, taskRunning || panelUpdating || taskStarting);
 
-  for (const formId of ['core-form', 'mail-form', 'advanced-form', 'push-form', 'notifications-form']) {
+  setDisabled($('core-form')?.querySelector('button[type=submit]'), savingForms.has('core-form') || taskRunning || panelUpdating);
+  for (const formId of ['mail-form', 'advanced-form', 'push-form']) {
     const formSubmit = $(formId)?.querySelector('button[type=submit]');
-    if (formSubmit) formSubmit.disabled = savingForms.has(formId) || taskRunning || panelUpdating;
+    setDisabled(formSubmit, savingForms.has(formId) || taskRunning || panelUpdating || !cfg?.configured);
   }
+  setDisabled(
+    $('notifications-form')?.querySelector('button[type=submit]'),
+    savingForms.has('notifications-form') || taskRunning || panelUpdating || !cfg?.backup_configured
+  );
 
   if (!cfg || !environment) return;
 
@@ -6256,15 +6935,16 @@ function renderPresentation() {
   }
 
   if (!cfg.files.length) {
-    $('latest-detail').textContent = backupActive
-      ? '备份服务运行中；本机暂无归档，可查看远程目标'
-      : cfg.backup_configured
-      ? '备份计划已保存；本机暂无归档'
-      : '配置备份计划后可创建第一份归档';
+    setText(
+      $('latest-detail'),
+      backupActive
+        ? '备份服务运行中；本机暂无归档，可查看远程目标'
+        : cfg.backup_configured
+        ? '备份计划已保存；本机暂无归档'
+        : '配置备份计划后可创建第一份归档'
+    );
     const empty = $('backup-files').querySelector('.empty');
     if (empty) {
-      const strong = document.createElement('strong');
-      strong.textContent = '本机暂无备份归档';
       const hasRemoteTarget = (cfg.extras?.targets || []).some(
         target => target.enabled !== false && (cfg.extras.remotes || []).find(remote => remote.name === target.name)?.type !== 'local'
       );
@@ -6277,46 +6957,68 @@ function renderPresentation() {
         : backup
         ? '备份服务已暂停，可重新启用或从远程存储下载备份。'
         : '备份计划已保存，启用备份服务后可创建第一份归档。';
-      empty.replaceChildren(strong, document.createTextNode(message));
+      if (empty.dataset.emptySig !== message) {
+        empty.dataset.emptySig = message;
+        const strong = document.createElement('strong');
+        strong.textContent = '本机暂无备份归档';
+        empty.replaceChildren(strong, document.createTextNode(message));
+      }
     }
   }
 
-  viewElement('vault', '.page-title>.muted').textContent = !cfg.configured
-    ? '填写基本信息、设置管理口令后即可部署。'
-    : !cfg.admin_set
-    ? '基本配置已保存，还需设置管理口令。'
-    : corePending
-    ? '有已保存的配置等待应用。'
-    : core
-    ? '管理域名、访问权限和运行参数；修改后保存并应用。'
-    : '配置已就绪，可以部署或重新启动密码库。';
+  setText(
+    viewElement('vault', '.page-title>.muted'),
+    !cfg.configured
+      ? '填写基本信息、设置管理口令后即可部署。'
+      : !cfg.admin_set
+      ? '基本配置已保存，还需设置管理口令。'
+      : corePending
+      ? '有已保存的配置等待应用。'
+      : core
+      ? '管理域名、访问权限和运行参数；修改后保存并应用。'
+      : '配置已就绪，可以部署或重新启动密码库。'
+  );
 
   const smtp = !!cfg.core.SMTP_HOST;
-  viewElement('mail', '.page-title h1').textContent = smtp ? '邮件服务' : '连接邮件服务';
-  viewElement('mail', '.page-title>.muted').textContent = smtp
-    ? '已填写 SMTP 配置，可在下方修改。是否能实际投递取决于邮箱服务商设置。'
-    : '填写邮箱服务商提供的 SMTP 信息，用于邀请、邮箱验证和密码提示。';
-  viewElement('mail', '.form-footer>span').textContent = hasUnsaved('core')
-    ? '修改尚未保存'
-    : corePending
-    ? '已保存，等待应用到密码库'
-    : smtp
-    ? '修改设置后保存，再应用到密码库'
-    : '填写后保存，邮件配置由密码库服务加载';
+  setText(viewElement('mail', '.page-title h1'), smtp ? '邮件服务' : '连接邮件服务');
+  setText(
+    viewElement('mail', '.page-title>.muted'),
+    smtp
+      ? '已填写 SMTP 配置，可在下方修改。是否能实际投递取决于邮箱服务商设置。'
+      : '填写邮箱服务商提供的 SMTP 信息，用于邀请、邮箱验证和密码提示。'
+  );
+  setText(
+    viewElement('mail', '.form-footer>span'),
+    !cfg.configured
+      ? '请先保存主服务基本信息，再保存邮件设置。'
+      : dirty.has('mail-form')
+      ? '修改尚未保存'
+      : corePending
+      ? '已保存，等待应用到密码库'
+      : smtp
+      ? '修改设置后保存，再应用到密码库'
+      : '填写后保存，邮件配置由密码库服务加载'
+  );
 
   const backupGroup = $('backup-form').querySelector('.config-group .card-heading p');
   if (backupGroup) {
-    backupGroup.textContent = cfg.backup_configured
-      ? '管理备份频率、保留策略与加密密码；已有远程目标保持不变。'
-      : '新建备份计划默认保存到本机，也可以添加远程目标。';
+    setText(
+      backupGroup,
+      cfg.backup_configured
+        ? '管理备份频率、保留策略与加密密码；已有远程目标保持不变。'
+        : '新建备份计划默认保存到本机，也可以添加远程目标。'
+    );
   }
-  $('backup-form').querySelector('.form-footer>span').textContent = hasUnsaved('backup')
-    ? '修改尚未保存'
-    : backupPending
-    ? '计划已保存，等待应用到备份服务'
-    : cfg.backup_configured
-    ? '修改计划后保存，再应用备份配置'
-    : '先填写备份计划与加密密码';
+  setText(
+    $('backup-form').querySelector('.form-footer>span'),
+    dirty.has('backup-form')
+      ? '修改尚未保存'
+      : backupPending
+      ? '计划已保存，等待应用到备份服务'
+      : cfg.backup_configured
+      ? '修改计划后保存，再应用备份配置'
+      : '先填写备份计划与加密密码'
+  );
 
   for (const button of document.querySelectorAll('[data-task="backup-start"]')) {
     if (!button.closest('[data-apply-scope]') && (button.id !== 'backup-service-start' || document.querySelector('[data-apply-scope=backup]').hidden)) {
@@ -6339,11 +7041,14 @@ function renderPresentation() {
 
   const coreStart = $('core-service-start');
   if (viewElement('vault', '[data-apply-scope]').hidden) {
-    coreStart.textContent = active ? '重启并应用' : '启动服务';
-    coreStart.disabled = taskRunning || stateUnknown || !ready || hasUnsaved('core');
+    setText(coreStart, active ? '重启并应用' : '启动服务');
+    setDisabled(coreStart, taskRunning || stateUnknown || !ready || hasUnsaved('core'));
     coreStart.onclick = () => startTask('deploy');
   }
-  $('core-service').querySelector('[data-task="upgrade"]').disabled = taskRunning || stateUnknown || !core || !ready;
+  const upgradeDisabled = taskRunning || panelUpdating || stateUnknown || !core || !ready;
+  for (const btn of document.querySelectorAll('[data-task="upgrade"]')) {
+    setDisabled(btn, upgradeDisabled);
+  }
 
   const prerequisite = !cfg.configured || !cfg.admin_set;
   $('backup-prerequisite').hidden = !prerequisite;
@@ -6380,12 +7085,13 @@ function renderPresentation() {
     : '先填写并保存下方备份计划，再启用服务。';
 
   const backupStart = $('backup-service-start');
-  backupStart.hidden = false;
+  setHidden(backupStart, false);
   if (document.querySelector('[data-apply-scope=backup]').hidden) {
-    backupStart.disabled = taskRunning || stateUnknown || prerequisite || !cfg.backup_configured || hasUnsaved('backup');
+    delete backupStart.dataset.navRepurposed;
+    setDisabled(backupStart, taskRunning || stateUnknown || prerequisite || !cfg.backup_configured || hasUnsaved('backup'));
     backupStart.onclick = () => startTask('backup-start');
   }
-  backupStart.className = backupActive ? 'secondary' : 'primary';
+  setClassName(backupStart, backupActive ? 'secondary' : 'primary');
 
   $('backup-service').querySelector('[data-task="upgrade-backup"]').disabled = taskRunning || stateUnknown || !backup;
 
@@ -6423,16 +7129,22 @@ function renderPresentation() {
   }
 
   if (cfg.backup_configured && !(cfg.extras?.targets || []).some(row => row.enabled !== false)) {
-    $('backup-service-description').textContent = '所有备份目标已停用，请先在“备份目标”页面启用一个。';
+    setText($('backup-service-description'), '所有备份目标已停用，请先在“备份目标”页面启用一个。');
     for (const button of document.querySelectorAll('[data-task="backup-start"],[data-task="backup-now"]')) {
-      button.disabled = true;
-      button.title = '请先在备份目标页面启用一个目标';
+      if (button.dataset.navRepurposed === 'true') continue;
+      setDisabled(button, true);
+      if (button.title !== '请先在备份目标页面启用一个目标') button.title = '请先在备份目标页面启用一个目标';
     }
   }
 
   updateGroupSummaries();
   syncOverviewAppleVisuals();
-  if (panelUpdating) document.querySelectorAll('[data-task]').forEach(button => (button.disabled = true));
+  if (panelUpdating) {
+    document.querySelectorAll('[data-task]').forEach(button => {
+      if (button.dataset.navRepurposed === 'true') return;
+      setDisabled(button, true);
+    });
+  }
   if (presentationJob?.state === 'running') {
     $('task-description').textContent = ['deploy', 'upgrade', 'upgrade-backup', 'install-docker'].includes(presentationJob.action)
       ? '正在准备并应用服务，镜像下载可能需要几分钟。'
@@ -6525,6 +7237,7 @@ function paintPanelUpdate(info) {
     clearTimeout(updateWatch);
     updateWatch = setTimeout(() => checkPanelUpdates(false), 3000);
   }
+  lastPanelUpdateSig = JSON.stringify([info, upgradeTargetBuild, !!upgradeMarker()]);
   syncVersionPopover();
   renderPresentation();
 }
@@ -6541,9 +7254,12 @@ async function checkPanelUpdates(force = false) {
     timedOut = true;
     controller.abort();
   }, 20000);
+  const hadError = !!updateCheckError;
+  const visibleCheck = force || versionPopoverOpen || hadError;
   checkingUpdates = true;
   updateCheckError = '';
-  syncVersionPopover();
+  if (visibleCheck) syncVersionPopover();
+  let updated = false;
   try {
     let response = await sessionRequest('/api/updates' + (force ? '?force=1' : ''), {
       credentials: 'same-origin',
@@ -6587,13 +7303,24 @@ async function checkPanelUpdates(force = false) {
       }
       return;
     }
+    const nextSig = JSON.stringify([info, upgradeTargetBuild, !!upgradeMarker()]);
+    if (!force && !hadError && panelUpdateInfo && nextSig === lastPanelUpdateSig) {
+      if (panelUpdating) {
+        clearTimeout(updateWatch);
+        updateWatch = setTimeout(() => checkPanelUpdates(false), 3000);
+      }
+      return;
+    }
+    updated = true;
     paintPanelUpdate(info);
   } catch (error) {
     if (isSessionTransition(error) || epoch !== authEpoch) return;
+    lastPanelUpdateSig = '';
+    updated = true;
     updateCheckError = timedOut ? '检查超时，请点击右上角刷新重试。' : '连接失败，请点击右上角刷新重试。';
-    $('panel-update').className = 'panel-update error';
-    $('update-message').textContent = panelUpdating ? '面板暂时离线，正在等待重新连接…' : '检查失败，点击版本号重试';
-    $('upgrade-panel').hidden = true;
+    setClassName($('panel-update'), 'panel-update error');
+    setText($('update-message'), panelUpdating ? '面板暂时离线，正在等待重新连接…' : '检查失败，点击版本号重试');
+    setHidden($('upgrade-panel'), true);
     if (panelUpdating) {
       clearTimeout(updateWatch);
       updateWatch = setTimeout(() => checkPanelUpdates(false), 3000);
@@ -6603,7 +7330,7 @@ async function checkPanelUpdates(force = false) {
     parentSignal.removeEventListener('abort', cancel);
     if (epoch === authEpoch) {
       checkingUpdates = false;
-      syncVersionPopover();
+      if (visibleCheck || updated || versionPopoverOpen) syncVersionPopover();
     }
   }
 }
@@ -6646,45 +7373,51 @@ function syncVersionPopover() {
   const latest = info?.latest;
   const failed = info?.progress?.state === 'failed' && info?.available;
   const error = updateCheckError || info?.error;
-  $('popover-current').textContent = 'v' + (info?.installed?.version || $('panel-version').textContent);
-  $('popover-latest').textContent = checkingUpdates ? '检查中…' : latest && !error ? 'v' + latest.version : error ? '暂不可用' : '等待检查';
-  $('refresh-updates').disabled = checkingUpdates || panelUpdating;
+  setText($('popover-current'), 'v' + (info?.installed?.version || $('panel-version').textContent));
+  setText($('popover-latest'), checkingUpdates ? '检查中…' : latest && !error ? 'v' + latest.version : error ? '暂不可用' : '等待检查');
+  setDisabled($('refresh-updates'), checkingUpdates || panelUpdating);
   $('refresh-updates').classList.toggle('is-checking', checkingUpdates);
-  $('refresh-updates').setAttribute('aria-busy', String(checkingUpdates));
+  setAttr($('refresh-updates'), 'aria-busy', String(checkingUpdates));
   const available = !!(info?.available && !error);
   $('check-updates').classList.toggle('has-update', available);
   $('panel-update').classList.toggle('error', !panelUpdating && !checkingUpdates && !!(error || failed));
   $('panel-update').classList.toggle('available', !panelUpdating && !checkingUpdates && available && !failed);
-  $('popover-status-title').textContent = panelUpdating
-    ? '正在更新面板'
-    : checkingUpdates
-    ? '正在检查更新'
-    : failed
-    ? '上次更新未完成'
-    : error
-    ? '暂时无法检查更新'
-    : available
-    ? '有新版本可用！'
-    : info
-    ? '已是最新版本'
-    : '检查面板更新';
+  setText(
+    $('popover-status-title'),
+    panelUpdating
+      ? '正在更新面板'
+      : checkingUpdates
+      ? '正在检查更新'
+      : failed
+      ? '上次更新未完成'
+      : error
+      ? '暂时无法检查更新'
+      : available
+      ? '有新版本可用！'
+      : info
+      ? '已是最新版本'
+      : '检查面板更新'
+  );
 
-  if (panelUpdating) $('update-message').textContent = '更新完成后自动刷新并回到面板，密码库服务保持运行。';
-  else if (failed) $('update-message').textContent = info.progress.error || '可重新检查后重试。';
-  else if (checkingUpdates) $('update-message').textContent = '正在获取最新版本信息，请稍候。';
-  else if (error) $('update-message').textContent = error;
+  if (panelUpdating) setText($('update-message'), '更新完成后自动刷新并回到面板，密码库服务保持运行。');
+  else if (failed) setText($('update-message'), info.progress.error || '可重新检查后重试。');
+  else if (checkingUpdates) setText($('update-message'), '正在获取最新版本信息，请稍候。');
+  else if (error) setText($('update-message'), error);
   else if (!panelUpdating && !error && latest) {
-    $('update-message').textContent = available
-      ? latest.version === info.installed.version
-        ? '包含新的修复，可立即更新。'
-        : 'v' + latest.version
-      : '当前面板无需更新。';
+    setText(
+      $('update-message'),
+      available
+        ? latest.version === info.installed.version
+          ? '包含新的修复，可立即更新。'
+          : 'v' + latest.version
+        : '当前面板无需更新。'
+    );
   }
-  $('upgrade-panel').hidden = !available || panelUpdating;
-  $('upgrade-panel').textContent = panelUpdating ? '正在更新…' : '↓ 立即更新';
-  $('upgrade-panel').disabled = checkingUpdates || panelUpdating || taskRunning || consoleRunning;
-  $('cancel-storage-for-update').hidden = !available || !storageWizardRunning() || panelUpdating;
-  if (storageWizardRunning() && available) $('update-message').textContent = '存储配置正在执行，结束配置后即可更新。';
+  setHidden($('upgrade-panel'), !available || panelUpdating);
+  setText($('upgrade-panel'), panelUpdating ? '正在更新…' : '↓ 立即更新');
+  setDisabled($('upgrade-panel'), checkingUpdates || panelUpdating || taskRunning || consoleRunning);
+  setHidden($('cancel-storage-for-update'), !available || !storageWizardRunning() || panelUpdating);
+  if (storageWizardRunning() && available) setText($('update-message'), '存储配置正在执行，结束配置后即可更新。');
   if (versionPopoverOpen) requestAnimationFrame(positionVersionPopover);
 }
 
@@ -6749,7 +7482,7 @@ initGlassSelectPopovers();
 
 document.querySelector('.theme-grid')?.addEventListener('keydown', event => {
   if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
-  const choices = Array.from(document.querySelectorAll('[data-theme-choice]'));
+  const choices = Array.from(event.currentTarget.querySelectorAll('[data-theme-choice]'));
   const idx = choices.indexOf(document.activeElement);
   if (idx < 0 || choices.length < 2) return;
   event.preventDefault();

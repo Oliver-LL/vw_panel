@@ -30,7 +30,7 @@ def arguments(help_text,provider):
     try:args=shlex.split(match[1])
     except ValueError:return None
     if not 1<=len(args)<=3 or args[0]!=provider:return None
-    if any(len(arg)>20000 or any(ord(c)<32 for c in arg) for arg in args):return None
+    if any(len(arg)>20000 or any(ord(c)<32 or 0x7f<=ord(c)<=0x9f or c in ('\u2028','\u2029') for c in arg) for arg in args):return None
     return args
 
 def wizard(manager,wizard_id):
@@ -39,10 +39,8 @@ def wizard(manager,wizard_id):
         raise ValueError('授权向导已过期，请重新开始。')
     return current
 
-def cancel(manager):
-    active=getattr(manager,'remote_oauth',None)
+def _cleanup(active):
     if not active:return
-    manager.remote_oauth=None
     try:subprocess.run(['docker','rm','-f',active['container']],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
     except (OSError,subprocess.TimeoutExpired):pass
     process=active['process']
@@ -52,13 +50,25 @@ def cancel(manager):
     except (OSError,subprocess.TimeoutExpired):
         try:process.kill()
         except OSError:pass
-    active['output'].close()
+    try:active['output'].close()
+    except OSError:pass
     Path(active['path']).unlink(missing_ok=True)
+
+def cancel(manager):
+    with manager.mutex:
+        active=getattr(manager,'remote_oauth',None)
+        if not active:return
+        manager.remote_oauth=None
+    _cleanup(active)
 
 def start(manager,wizard_id):
     from manager import write_private
     current=wizard(manager,wizard_id);args=current.get('oauth_args')
     if not args or args[0] not in PROVIDERS:raise ValueError('此存储暂不支持面板生成授权链接，请使用手动授权入口。')
+    with manager.mutex:
+        job_id=manager.job.get('id')
+        if job_id and getattr(manager,'remote_cancelled_job',None)==job_id:
+            raise ValueError('存储配置已取消，可重新开始或更新面板。')
     cancel(manager)
     # rclone's registered redirect is loopback. Never expose its callback on a public port.
     with socket.socket() as sock:
@@ -75,41 +85,63 @@ def start(manager,wizard_id):
             'ttionya/vaultwarden-backup:latest','-ec',script],stdin=subprocess.PIPE,stdout=output,stderr=subprocess.STDOUT,start_new_session=True)
     except OSError:
         output.close();path.unlink(missing_ok=True);raise ValueError('无法启动授权服务，请确认 Docker 和备份镜像可用。')
-    manager.remote_oauth={'wizard_id':current['id'],'provider':args[0],'process':process,'container':container,'output':output,'path':str(path),'expires':time.time()+600}
+    active={'wizard_id':current['id'],'provider':args[0],'process':process,'container':container,'output':output,'path':str(path),'expires':time.time()+600}
+    with manager.mutex:
+        if job_id and getattr(manager,'remote_cancelled_job',None)==job_id:
+            cancelled=True
+        else:
+            cancelled=False
+            manager.remote_oauth=active
+    if cancelled:
+        _cleanup(active)
+        raise ValueError('存储配置已取消，可重新开始或更新面板。')
     try:
         process.stdin.write(('\n'.join(args+['']*(3-len(args)))+'\n').encode());process.stdin.close()
         deadline=time.monotonic()+20
         while time.monotonic()<deadline:
+            with manager.mutex:
+                if getattr(manager,'remote_oauth',None) is not active or (job_id and getattr(manager,'remote_cancelled_job',None)==job_id):
+                    raise ValueError('存储配置已取消，可重新开始或更新面板。')
             output.flush();raw=path.read_bytes()[:1000000].decode('utf-8','replace')
             match=re.search(r'http://127\.0\.0\.1:53682/auth\?state=([A-Za-z0-9_~.%+-]+)',raw)
             if match:
                 state=parse_qs(urlsplit(match[0]).query)['state'][0]
                 status,headers=request_local('auth?'+urlencode({'state':state}));auth_url=headers.get('Location',headers.get('location',''))
                 parsed=urlsplit(auth_url)
-                if status not in (302,303,307) or parsed.scheme!='https' or parsed.hostname not in PROVIDERS[args[0]][1] or parsed.username or parsed.password or parsed.port not in (None,443):
+                if status not in (302,303,307) or parsed.scheme!='https' or parsed.hostname not in PROVIDERS[args[0]][1] or parsed.username is not None or parsed.password is not None or parsed.port not in (None,443):
                     raise ValueError('授权服务未返回受支持的登录地址，请重新开始。')
-                manager.remote_oauth['state']=state
-                manager.job['result']={'wizard_id':current['id'],'browser_oauth':{'url':auth_url,'provider':PROVIDERS[args[0]][0],'expires':manager.remote_oauth['expires']}}
+                with manager.mutex:
+                    if getattr(manager,'remote_oauth',None) is not active or (job_id and getattr(manager,'remote_cancelled_job',None)==job_id):
+                        raise ValueError('存储配置已取消，可重新开始或更新面板。')
+                    active['state']=state
+                    manager.job['result']={'wizard_id':current['id'],'browser_oauth':{'url':auth_url,'provider':PROVIDERS[args[0]][0],'expires':active['expires']}}
                 manager.emit('授权链接已生成。请打开服务商页面完成授权，然后返回面板。');return
             if process.poll() is not None:break
             time.sleep(.1)
         raise ValueError('授权服务未能就绪，请确认备份镜像可正常运行后重试。')
     except (OSError,URLError,http.client.HTTPException):
-        cancel(manager);raise ValueError('生成授权链接失败，请检查服务器网络后重试。') from None
+        cancel(manager)
+        with manager.mutex:
+            was_cancelled=bool(job_id and getattr(manager,'remote_cancelled_job',None)==job_id)
+        if was_cancelled:raise ValueError('存储配置已取消，可重新开始或更新面板。') from None
+        raise ValueError('生成授权链接失败，请检查服务器网络后重试。') from None
     except Exception:
         cancel(manager);raise
 
 def complete(manager,wizard_id,callback_url):
-    current=wizard(manager,wizard_id);active=getattr(manager,'remote_oauth',None)
+    current=wizard(manager,wizard_id)
+    with manager.mutex:
+        active=getattr(manager,'remote_oauth',None)
+        expected_state=active.get('state','') if active else ''
     if not active or active['wizard_id']!=current['id'] or time.time()>active['expires']:
         cancel(manager);raise ValueError('授权链接已过期，请重新生成。')
     parsed=urlsplit(callback_url)
     try:valid_port=parsed.port==53682
     except ValueError:valid_port=False
-    if parsed.scheme!='http' or parsed.hostname not in ('127.0.0.1','localhost','localhost.rclone.org') or not valid_port or parsed.path not in ('','/') or parsed.username or parsed.password or parsed.fragment:
+    if parsed.scheme!='http' or parsed.hostname not in ('127.0.0.1','localhost','localhost.rclone.org') or not valid_port or parsed.path not in ('','/') or parsed.username is not None or parsed.password is not None or parsed.fragment:
         raise ValueError('请复制授权后地址栏中完整的 http://127.0.0.1:53682/ 开头地址。')
     query=parse_qs(parsed.query)
-    if any(len(query.get(key,[]))!=1 for key in ('state',)) or not hmac.compare_digest(query['state'][0],active.get('state','')):
+    if any(len(query.get(key,[]))!=1 for key in ('state',)) or not hmac.compare_digest(query['state'][0].encode('utf-8'),expected_state.encode('utf-8')):
         raise ValueError('这不是本次授权的返回地址，请使用刚打开的授权页面重新操作。')
     if query.get('error'):
         cancel(manager);raise ValueError('你取消了云盘授权，可以重新生成链接后再试。')

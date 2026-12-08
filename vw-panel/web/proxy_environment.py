@@ -8,8 +8,32 @@ import subprocess
 import time
 
 NETWORK_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
+_PORT_MAPPING = re.compile(r':(\d+)(?:-(\d+))?->\d+(?:-\d+)?/tcp\b')
+_CONTAINER_CGROUP = re.compile(
+    r'(?:^|/)(?:docker|lxc|containerd|cri-containerd)(?:/|-[a-f0-9]{12,64}\.scope)'
+    r'|(?:^|/)kubepods(?:\.slice)?/'
+    r'|(?:^|/)libpod-[a-f0-9]{12,64}\.scope'
+    r'|(?:^|/)lxc\.payload\.'
+)
 CONTAINER_FORMAT = ('{"name":{{json .Name}},"running":{{json .State.Running}},'
                     '"networks":{{json .NetworkSettings.Networks}},"mounts":{{json .Mounts}},"ports":{{json .NetworkSettings.Ports}}}')
+
+
+def published_tcp_ports(ports_str, target_ports=(80, 443)):
+    found = set()
+    for start_s, end_s in _PORT_MAPPING.findall(str(ports_str or '')):
+        start = int(start_s)
+        end = int(end_s) if end_s else start
+        if end < start:
+            continue
+        if target_ports is None:
+            if end - start <= 1024:
+                found.update(range(start, end + 1))
+        else:
+            for port in target_ports:
+                if start <= port <= end:
+                    found.add(port)
+    return found
 
 
 def docker(args):
@@ -20,7 +44,7 @@ class _NetworkInspectError(ValueError):
     """Raised when Docker network inspection itself fails rather than excluding a network."""
 
 
-def existing_network(name):
+def _network_driver(name):
     if not isinstance(name, str) or not NETWORK_NAME.fullmatch(name) or name in ('bridge', 'host', 'none'):
         raise ValueError('请选择反代容器使用的自定义 Docker 网络，不能使用 bridge、host 或 none。')
     try:
@@ -32,10 +56,16 @@ def existing_network(name):
         raise _NetworkInspectError('无法读取 Docker 网络，请确认 Docker 已启动后重新检测。')
     if not isinstance(data, dict):
         raise _NetworkInspectError('Docker 网络信息无效，请重新检测。')
-    if data.get('Driver') != 'bridge' and not (data.get('Driver') == 'overlay' and data.get('Attachable')):
+    driver = data.get('Driver')
+    if driver != 'bridge' and not (driver == 'overlay' and data.get('Attachable')):
         raise ValueError('该网络不支持此处的容器接入，请使用自定义 bridge 网络或可接入的 overlay 网络。')
     if data.get('Internal'):
         raise ValueError('该网络禁止外部连接，请选择可访问外网的反代网络。')
+    return driver
+
+
+def existing_network(name):
+    _network_driver(name)
     return name
 
 
@@ -70,7 +100,7 @@ def proxy_kind(row):
              'apache': 'Apache', 'swag': 'Nginx / OpenResty'}
     if image_name in known:
         return known[image_name]
-    if re.search(r':(?:80|443)->', str(row.get('Ports', ''))):
+    if published_tcp_ports(row.get('Ports', '')):
         return '占用 Web 端口的容器'
     return ''
 
@@ -90,7 +120,7 @@ def detect_environment():
         deadline = time.monotonic() + 12
         parsed_rows = [json.loads(line) for line in rows.stdout.splitlines() if line.strip()]
         for row in parsed_rows:
-            result['busy_ports'] = sorted(set(result['busy_ports']) | {int(port) for port in re.findall(r':(80|443)->', row.get('Ports', ''))})
+            result['busy_ports'] = sorted(set(result['busy_ports']) | published_tcp_ports(row.get('Ports', '')))
         networks = {}
         candidates = [row for row in parsed_rows if proxy_kind(row)]
         if len(candidates) > 32:
@@ -109,7 +139,8 @@ def detect_environment():
                 continue
             info = json.loads(inspected.stdout)
             usable = []
-            for name in sorted((info.get('networks') or {})):
+            info_networks = info.get('networks') or {}
+            for name in sorted(info_networks):
                 if time.monotonic() >= deadline:
                     result['complete'] = False
                     break
@@ -117,19 +148,48 @@ def detect_environment():
                     continue
                 if name not in networks:
                     try:
-                        existing_network(name)
-                        networks[name] = True
+                        networks[name] = _network_driver(name)
                     except _NetworkInspectError:
-                        networks[name] = False
+                        networks[name] = ''
                         result['complete'] = False
                     except ValueError:
-                        networks[name] = False
+                        networks[name] = ''
                 if networks[name]:
                     usable.append(name)
-            admin=next((p for p in (info.get('ports') or {}).get('81/tcp',[]) or [] if str(p.get('HostPort','')).isdigit()),{})
-            result['proxies'].append({'id': container, 'name': str(info.get('name', '')).lstrip('/'),
-                                      'kind': proxy_kind(row), 'source':'docker', 'running': info.get('running') is True,
-                                      'networks': usable, 'https_published': any(str(p.get('HostPort')) == '443' for p in (info.get('ports') or {}).get('443/tcp') or []),'admin_port':int(admin['HostPort']) if admin else None,'admin_bind': admin.get('HostIp', ''), 'admin_local':admin.get('HostIp') in ('127.0.0.1','::1')})
+            info_ports = info.get('ports') or {}
+            admin_bindings = [
+                p for p in (info_ports.get('81/tcp') or [])
+                if isinstance(p, dict) and str(p.get('HostPort', '')).isdigit()
+            ]
+            admin_local = bool(admin_bindings) and all(
+                p.get('HostIp') in ('127.0.0.1', '::1') for p in admin_bindings
+            )
+            public_admin = next(
+                (p for p in admin_bindings if p.get('HostIp') not in ('127.0.0.1', '::1')), None
+            )
+            admin = public_admin or (admin_bindings[0] if admin_bindings else {})
+            web_ports = published_tcp_ports(row.get('Ports', ''))
+            for spec, bindings in info_ports.items():
+                if not isinstance(spec, str) or not spec.endswith('/tcp') or not isinstance(bindings, list):
+                    continue
+                for binding in bindings:
+                    if isinstance(binding, dict) and str(binding.get('HostPort', '')) in ('80', '443'):
+                        web_ports.add(int(binding['HostPort']))
+            result['proxies'].append({
+                'id': container,
+                'name': str(info.get('name', '')).lstrip('/'),
+                'kind': proxy_kind(row),
+                'source': 'docker',
+                'running': info.get('running') is True,
+                'networks': usable,
+                'network_drivers': {n: networks[n] for n in usable},
+                'ports': sorted(web_ports),
+                'host_network': 'host' in info_networks,
+                'https_published': 443 in web_ports,
+                'admin_port': int(admin['HostPort']) if admin else None,
+                'admin_bind': admin.get('HostIp', ''),
+                'admin_local': admin_local,
+            })
         if not result['complete']:
             result['message'] = '部分容器信息未能读取，请重新检测；本次不会自动选择网络。'
     except FileNotFoundError:
@@ -163,13 +223,26 @@ def ensure_caddy_available(managed_file=None):
         rows = docker(['ps', '--format', '{{json .}}'])
         if rows.returncode == 0:
             for line in rows.stdout.splitlines():
-                ports = sorted(set(ports) | {int(port) for port in re.findall(r':(80|443)->', json.loads(line).get('Ports', ''))})
+                ports = sorted(set(ports) | published_tcp_ports(json.loads(line).get('Ports', '')))
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     if ports:
         raise ValueError('端口 %s 已被占用，无法启动新的 Caddy。请选择已有反代方式。' % ' / '.join(map(str, ports)))
 
 HOST_SERVICES = {'nginx':'Nginx','caddy':'Caddy','traefik':'Traefik','haproxy':'HAProxy','apache2':'Apache','httpd':'Apache'}
+
+
+def _pid_in_container(pid):
+    try:
+        text = Path('/proc/%d/cgroup' % int(pid)).read_text(encoding='utf-8', errors='replace')
+    except (OSError, ValueError):
+        return False
+    for line in text.splitlines():
+        parts = line.split(':', 2)
+        path = parts[2] if len(parts) == 3 else line
+        if _CONTAINER_CGROUP.search(path):
+            return True
+    return False
 
 
 def host_proxies():
@@ -183,8 +256,9 @@ def host_proxies():
             if len(parts)<5:continue
             match=re.search(r':(\d+)$',parts[3])
             if not match:continue
-            for process in re.findall(r'\("([^\"]+)",pid=\d+',line):
+            for process, pid in re.findall(r'\("([^\"]+)",pid=(\d+)',line):
                 if process not in HOST_SERVICES:continue
+                if _pid_in_container(pid):continue
                 item=found.setdefault(process,{'id':'host:'+process,'name':process,'kind':HOST_SERVICES[process],
                     'source':'host','running':True,'networks':[],'ports':[]})
                 port=int(match[1])
@@ -193,19 +267,43 @@ def host_proxies():
     except (OSError,subprocess.SubprocessError):return [],False
 
 
+def _recommendable_networks(proxy):
+    nets = proxy.get('networks') or []
+    drivers = proxy.get('network_drivers')
+    if isinstance(drivers, dict):
+        return [n for n in nets if drivers.get(n) == 'bridge']
+    return list(nets)
+
+
+def _has_web_port(proxy, environment):
+    if proxy.get('source') == 'host':
+        return any(port in (80, 443) for port in (proxy.get('ports') or []))
+    if 'ports' in proxy:
+        if any(port in (80, 443) for port in (proxy.get('ports') or [])):
+            return True
+        if proxy.get('host_network') and any(port in (80, 443) for port in (environment.get('busy_ports') or [])):
+            return True
+        return False
+    if 'https_published' in proxy:
+        return bool(proxy.get('https_published')) or bool(environment.get('busy_ports'))
+    return True
+
+
 def recommendation(environment):
     running=[p for p in environment.get('proxies',[]) if p.get('running')]
-    known=[p for p in running if p.get('kind')!='占用 Web 端口的容器']
-    if len(known)==1 and len(running)==1:
-        proxy=known[0]
+    entry_running=[p for p in running if _has_web_port(p, environment)]
+    entry_known=[p for p in entry_running if p.get('kind')!='占用 Web 端口的容器']
+    if len(entry_known)==1 and len(entry_running)==1:
+        proxy=entry_known[0]
         if proxy.get('source')=='host':return {'state':'existing','mode':'host_ext','target':proxy['id'],'name':proxy['name'],'kind':proxy['kind']}
-        if proxy.get('networks') and environment.get('complete'):
+        if _recommendable_networks(proxy) and environment.get('complete'):
             return {'state':'existing','mode':'docker_ext','target':proxy['id'],'name':proxy['name'],'kind':proxy['kind']}
-    if len(running)>1:return {'state':'choose','reason':'检测到多个入口服务，请选择要复用的反代。'}
-    if known:return {'state':'choose','reason':'检测到反代，但没有可直接接入的自定义网络。请先配置其网络，再重新检测；也可手动选择接入方式。'}
-    if environment.get('proxies') and not running:return {'state':'choose','reason':'发现尚未运行的反代。请先启动后重新检测，或手动选择新装服务。'}
-    if running:return {'state':'unknown','reason':'发现占用 Web 入口的容器，但未确认其反代类型。请重新检测或手动选择，面板不会自动覆盖入口。'}
+    if len(entry_running)>1:return {'state':'choose','reason':'检测到多个入口服务，请选择要复用的反代。'}
+    if entry_known:return {'state':'choose','reason':'检测到反代，但没有可直接接入的自定义 bridge 网络。请先配置其网络，再重新检测；也可手动选择接入方式。'}
+    if entry_running:return {'state':'unknown','reason':'发现占用 Web 入口的容器，但未确认其反代类型。请重新检测或手动选择，面板不会自动覆盖入口。'}
     if environment.get('busy_ports'):return {'state':'unknown','reason':'80 / 443 已有服务占用，但暂未识别出反代类型。请重新检测或手动选择，面板不会自动覆盖入口。'}
+    if running:return {'state':'choose','reason':'检测到未监听 80 / 443 的服务，未自动推荐接入；如确需复用请手动选择，或直接新装反代。'}
+    if environment.get('proxies') and not running:return {'state':'choose','reason':'发现尚未运行的反代。请先启动后重新检测，或手动选择新装服务。'}
     if environment.get('ports_checked') and (environment.get('complete') and environment.get('available') or environment.get('docker_installed') is False):
         return {'state':'install','mode':'caddy','reason':'未发现正在使用的反代入口，80 / 443 空闲，可直接安装反代。'}
     return {'state':'unknown','reason':'暂时无法完整确认服务器环境。请重新检测，或手动指定接入方式。'}

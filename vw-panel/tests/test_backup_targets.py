@@ -24,7 +24,7 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(self.meta.stat().st_mode&0o777,0o600)
 
     def test_toggle_reloads_running_backup_and_rolls_back_failure(self):
-        self.prepare();save(self.manager,[{'name':'BitwardenBackup','directory':'/local','enabled':True},{'name':'Cloud','directory':'/cloud','enabled':True}]);targets=read(self.manager)
+        self.prepare();save(self.manager,[{'name':'BitwardenBackup','directory':'/vwp/backups/local','enabled':True},{'name':'Cloud','directory':'/cloud','enabled':True}]);targets=read(self.manager)
         with patch('backup_targets.running',return_value=True),patch.object(self.manager,'_command',return_value='') as command:
             self.manager.start('backup-target-toggle',{'id':targets[0]['id'],'enabled':False});self.assertEqual(self.wait_job()['state'],'success')
         self.assertIn('--force-recreate',command.call_args[0][0]);self.assertEqual(read_vars(self.env)['RCLONE_REMOTE_NAME'],'Cloud');self.assertFalse(read(self.manager)[0]['enabled'])
@@ -50,7 +50,7 @@ class TargetTests(unittest.TestCase):
 
     def test_original_bash_edits_are_imported_while_disabled_definitions_survive(self):
         from manager import update_vars
-        self.prepare();save(self.manager,[{'name':'BitwardenBackup','directory':'/local','enabled':False},{'name':'Cloud','directory':'/cloud','enabled':True}])
+        self.prepare();save(self.manager,[{'name':'BitwardenBackup','directory':'/vwp/backups/local','enabled':False},{'name':'Cloud','directory':'/cloud','enabled':True}])
         update_vars(self.env,{'RCLONE_REMOTE_DIR':'/changed-by-bash'})
         targets=read(self.manager);self.assertEqual(targets[0]['name'],'Cloud');self.assertEqual(targets[0]['directory'],'/changed-by-bash');self.assertTrue(targets[0]['enabled'])
         self.assertEqual(targets[1]['name'],'BitwardenBackup');self.assertFalse(targets[1]['enabled'])

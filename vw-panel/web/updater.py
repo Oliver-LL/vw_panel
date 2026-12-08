@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -85,10 +86,53 @@ class Updates:
 
     def progress(self):
         path = self.state / 'update.json'
-        value = json.loads(path.read_text()) if path.exists() else {'state': 'idle'}
-        if value.get('state') == 'upgrading' and time.time() - value.get('started', 0) > 1800:
-            value.update(state='failed', error='升级任务超时，请查看 journalctl -u vw-panel-update-* 后重试。')
-            private_json(path, value)
+        corrupt = False
+        value = {'state': 'idle'}
+        try:
+            if path.exists():
+                value = json.loads(path.read_text())
+        except (OSError, ValueError, TypeError, AttributeError):
+            corrupt = True
+        if not corrupt and (not isinstance(value, dict) or not isinstance(value.get('state'), str)):
+            corrupt = True
+        if not corrupt and value.get('state') == 'upgrading':
+            started = value.get('started', 0)
+            if isinstance(started, bool) or not isinstance(started, (int, float)) or not math.isfinite(started):
+                corrupt = True
+        if corrupt:
+            fallback = {'state': 'failed', 'error': '更新状态文件已损坏，已重置为空闲检查。'}
+            try:
+                private_json(path, fallback)
+            except OSError:
+                pass
+            return dict(fallback)
+        if value.get('state') == 'upgrading':
+            age = time.time() - value.get('started', 0)
+            if age > 1800:
+                value.update(state='failed', error='升级任务超时，请查看 journalctl -u vw-panel-update-* 后重试。')
+                try:
+                    private_json(path, value)
+                except OSError:
+                    pass
+            elif age > 10:
+                token = value.get('token')
+                if isinstance(token, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', token):
+                    systemctl = shutil.which('systemctl')
+                    if systemctl:
+                        try:
+                            probe = subprocess.run(
+                                [systemctl, 'is-active', 'vw-panel-update-' + token],
+                                capture_output=True, text=True, timeout=5,
+                            )
+                            unit_state = (getattr(probe, 'stdout', None) or '').strip()
+                            if unit_state in ('inactive', 'failed', 'unknown'):
+                                value.update(state='failed', error='升级任务已中断，请查看 journalctl -u vw-panel-update-* 后重试。')
+                                try:
+                                    private_json(path, value)
+                                except OSError:
+                                    pass
+                        except (OSError, subprocess.SubprocessError):
+                            pass
         return {key: value[key] for key in ('state', 'started', 'finished', 'error', 'target_version') if key in value}
 
     def busy(self):
@@ -161,12 +205,36 @@ class Updates:
 
     def apply(self, token):
         path = self.state / 'update.json'
-        value = json.loads(path.read_text())
-        if value.get('token') != token or value.get('state') != 'upgrading':
+        try:
+            value = json.loads(path.read_text())
+        except (OSError, ValueError):
+            raise ValueError('升级请求不存在或已失效。') from None
+        if not isinstance(value, dict) or value.get('token') != token or value.get('state') != 'upgrading':
             raise ValueError('升级请求不存在或已失效。')
         expected = manifest(value)
         folder = self.state / ('update-' + token)
+        lock_guard = None
+        lock_held = False
         try:
+            self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock_guard = (self.state / 'install.lock').open('a')
+            # Wait briefly for start() to release its launch guard right after systemd-run returns.
+            lock_deadline = time.monotonic() + 15
+            while True:
+                try:
+                    fcntl.flock(lock_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_held = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= lock_deadline:
+                        raise ValueError('另一个安装器或卸载操作正在运行，已中止升级。')
+                    time.sleep(0.1)
+            try:
+                latest_req = json.loads(path.read_text()) if path.exists() else {}
+            except (OSError, ValueError):
+                latest_req = {}
+            if not isinstance(latest_req, dict) or latest_req.get('token') != token or latest_req.get('state') != 'upgrading':
+                raise ValueError('升级请求不存在或已失效。')
             folder.mkdir(mode=0o700)
             installed = self.installed()
             edition = installed.get('edition', 'full')
@@ -187,11 +255,28 @@ class Updates:
                 raise ValueError('下载校验失败，尚未执行安装。请重新检查版本后重试。')
             installer = folder / 'install.sh'
             installer.write_bytes(body);installer.chmod(0o700)
+            header_chunk = body.split(b'\n__VW_PANEL_PAYLOAD__\n', 1)[0]
+            supports_held_lock = b'VW_PANEL_INSTALL_LOCK_HELD' in header_chunk
+            needs_release_for_legacy_flock = (b'flock -n 8' in header_chunk) and not supports_held_lock
+            run_kwargs = {}
+            if supports_held_lock:
+                run_kwargs['env'] = dict(os.environ, VW_PANEL_INSTALL_LOCK_HELD='1')
             log = self.state / 'update.log'
             fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, 'wb') as output:
-                result = subprocess.run(['bash', str(installer), '--upgrade'], stdin=subprocess.DEVNULL,
-                                        stdout=output, stderr=output, timeout=900)
+                if needs_release_for_legacy_flock and lock_held:
+                    fcntl.flock(lock_guard, fcntl.LOCK_UN)
+                    lock_held = False
+                try:
+                    result = subprocess.run(['bash', str(installer), '--upgrade'], stdin=subprocess.DEVNULL,
+                                            stdout=output, stderr=output, timeout=900, **run_kwargs)
+                finally:
+                    if needs_release_for_legacy_flock and lock_guard is not None and not lock_held:
+                        try:
+                            fcntl.flock(lock_guard, fcntl.LOCK_EX)
+                            lock_held = True
+                        except OSError:
+                            pass
             if result.returncode:
                 raise ValueError('面板升级未完成，请查看 /var/lib/vw-panel/update.log；安装器启动检查失败时会尝试回退。')
             installed = self.installed()
@@ -209,9 +294,14 @@ class Updates:
                 current = json.loads(path.read_text()) if path.exists() else {}
             except (OSError, ValueError):
                 current = {}
-            if current.get('token') == token:
+            if isinstance(current, dict) and current.get('token') == token:
                 private_json(path, value)
             shutil.rmtree(folder, ignore_errors=True)
+            if lock_guard is not None:
+                try:
+                    lock_guard.close()
+                except OSError:
+                    pass
 
 
 def main():

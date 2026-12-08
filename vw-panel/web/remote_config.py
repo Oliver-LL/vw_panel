@@ -43,21 +43,27 @@ def run(manager,path,data,folder):
 
 def cancel(manager,job_id):
     running=False
+    container_name=None
     with manager.mutex:
         job=manager.job
         if not job_id or job.get('id')!=job_id:raise ValueError('任务已变化，请刷新后重试。')
         if job.get('action') not in ACTIONS:raise ValueError('这里只能取消存储配置，不能中断其他操作。')
+        if job.get('result',{}).get('done'):raise ValueError('配置已保存，无需取消。')
         if job.get('state')=='running':
-            if job.get('result',{}).get('done'):raise ValueError('配置已保存，无需取消。')
             manager.remote_cancelled_job=job_id
             job['cancelled']=True
             call=getattr(manager,'remote_config_call',{})
-            process=call.get('process') if call.get('job_id')==job_id else None
-            if process is not None:
-                try:process.terminate()
-                except OSError:pass
+            if call.get('job_id')==job_id:
+                container_name=call.get('name')
+                process=call.get('process')
+                if process is not None:
+                    try:process.terminate()
+                    except OSError:pass
             running=True
     if running:
+        if container_name:
+            try:subprocess.run(['docker','rm','-f',container_name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+            except (OSError,subprocess.TimeoutExpired):pass
         from browser_oauth import cancel as cancel_oauth
         cancel_oauth(manager)
         return {'ok':True,'message':'正在取消存储配置，任务结束后即可更新面板。'}
@@ -67,13 +73,15 @@ def cancel(manager,job_id):
             job=manager.job
             if job.get('id')!=job_id:raise ValueError('任务已变化，请刷新后重试。')
             if job.get('action') not in ACTIONS:raise ValueError('这里只能取消存储配置，不能中断其他操作。')
+            if job.get('result',{}).get('done'):raise ValueError('配置已保存，无需取消。')
         from browser_oauth import cancel as cancel_oauth
         cancel_oauth(manager)
-        wizard=getattr(manager,'remote_wizard',None)
-        if wizard:shutil.rmtree(wizard['folder'],ignore_errors=True)
-        manager.remote_wizard=None
         with manager.mutex:
-            if manager.job.get('id')==job_id:
+            wizard=getattr(manager,'remote_wizard',None)
+            manager.remote_wizard=None
+        if wizard:shutil.rmtree(wizard['folder'],ignore_errors=True)
+        with manager.mutex:
+            if manager.job.get('id')==job_id and not manager.job.get('result',{}).get('done'):
                 manager.job['result']={'wizard_cancelled':True}
                 manager.job['cancelled']=True
     return {'ok':True,'message':'存储配置已结束，现有存储配置保留。'}

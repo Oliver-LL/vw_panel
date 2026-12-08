@@ -42,6 +42,9 @@ class RemoteBrowserTests(unittest.TestCase):
             self.assertEqual([row['name'] for row in job['result']['remote_files']],['one.zip'])
         self.assertEqual(seen[0][0][1],'Cloud:my-bucket/VaultBackup')
         def download(args,config_file,**kwargs):
+            if args[0]=='lsjson':
+                self.assertEqual(args[-1],'Cloud:my-bucket/VaultBackup/one.zip')
+                return json.dumps({'Size':7,'IsDir':False,'Name':'one.zip'})
             self.assertEqual(args[0],'copyto');self.assertEqual(args[1],'Cloud:my-bucket/VaultBackup/one.zip')
             (kwargs['download_dir']/Path(args[2]).name).write_bytes(b'archive')
             return ''
@@ -51,6 +54,7 @@ class RemoteBrowserTests(unittest.TestCase):
             self.assertTrue((self.backup_dir/'backups'/job['result']['downloaded_file']).exists())
         before=list((self.backup_dir/'backups/downloaded').iterdir())
         def failed(args,config_file,**kwargs):
+            if args[0]=='lsjson':return json.dumps({'Size':7,'IsDir':False,'Name':'two.zip'})
             (kwargs['download_dir']/Path(args[2]).name).write_bytes(b'partial');raise ValueError('connection lost')
         with patch.object(self.manager,'rclone_probe',side_effect=failed):
             self.manager.start('remote-download',{'name':'Cloud','file':'two.zip'})
@@ -63,8 +67,18 @@ class RemoteBrowserTests(unittest.TestCase):
             seen.append(args);stderr.write(b'403 SignatureDoesNotMatch PrivateSigningSecret');return SimpleNamespace(returncode=1)
         with patch('operations.subprocess.run',side_effect=fail),self.assertRaisesRegex(ValueError,'SignatureDoesNotMatch'):
             self.manager.rclone_probe(['lsjson','Cloud:my-bucket/VaultBackup'],self.config,label='读取备份')
-        self.assertIn(str(self.backup_dir/'backups')+':/bitwarden/backup:ro',seen[0])
-        self.assertIn(str(self.manager.paths()[0]/'data')+':/bitwarden/data:ro',seen[0])
+        # External remote probes must NOT mount local backup files or live Vaultwarden app/data.
+        self.assertNotIn(str(self.backup_dir/'backups')+':/bitwarden/backup:ro',seen[0])
+        self.assertNotIn(str(self.manager.paths()[0]/'data')+':/bitwarden/data:ro',seen[0])
+        self.assertNotIn(str(self.backup_dir/'backups')+':/vwp/backups:ro',seen[0])
+        # Local remote probes mount only backups:/vwp/backups:ro (still never app/data).
+        local_seen=[]
+        def ok_local(args,stdout=None,stderr=None,timeout=None):
+            local_seen.append(args);stdout.write(b'[]');return SimpleNamespace(returncode=0)
+        with patch('operations.subprocess.run',side_effect=ok_local):
+            self.manager.rclone_probe(['lsjson','BitwardenBackup:/vwp/backups'],self.config,label='读取本地备份')
+        self.assertIn(str(self.backup_dir/'backups')+':/vwp/backups:ro',local_seen[0])
+        self.assertNotIn(str(self.manager.paths()[0]/'data')+':/bitwarden/data:ro',local_seen[0])
         self.manager.logfile.seek(0);output=self.manager.logfile.read().decode()
         self.assertNotIn('PrivateSigningSecret',output);self.assertIn('SignatureDoesNotMatch',output)
 

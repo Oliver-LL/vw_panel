@@ -25,6 +25,159 @@ EXTRA_TASKS = {'info': '访问信息与系统状态', 'doctor': '环境体检', 
     'upgrade-backup': '升级备份服务', 'existing-npm': '配置现有 NPM 站点', 'backup-file-delete': '删除本机备份'}
 BOOL_KEYS = ('ENABLE_WEBSOCKET', 'WEB_VAULT_ENABLED', 'EMERGENCY_ACCESS_ALLOWED', 'ENABLE_DB_WAL')
 NUM_KEYS = ('ADMIN_RATELIMIT_MAX_BURST', 'ADMIN_RATELIMIT_SECONDS', 'ADMIN_SESSION_LIFETIME','LOGIN_RATELIMIT_MAX_BURST','LOGIN_RATELIMIT_SECONDS')
+ARCHIVE_EXTENSIONS = ('.zip', '.7z')
+BACKUP_FILE_EXTENSIONS = ('.zip', '.7z', '.sqlite3', '.json', '.tar', '.tar.gz', '.tgz')
+NESTED_TAR_EXTENSIONS = ('.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tar.xz')
+ACTIVE_CONTAINER_STATES = ('running', 'restarting', 'paused')
+MAX_PROBE_OUTPUT_BYTES = 8 * 1024 * 1024
+DOWNLOAD_HEADROOM_BYTES = 256 * 1024 * 1024
+CORE_TOPOLOGY_KEYS = (
+    'PROXY_MODE', 'DOCKER_NET', 'PANEL_PROXY_TARGET', 'PANEL_PROXY_NAME',
+    'EXT_PORT', 'CADDY_DIR', 'CADDY_EXISTS', 'EXISTING_CADDY_ID', 'SKIP_CADDY',
+)
+
+
+def _has_bad_control(value):
+    return any(ord(c) < 32 or 0x7f <= ord(c) <= 0x9f or c in ('\u2028', '\u2029') for c in value)
+
+
+def _split_lines_lf(content):
+    lines = content.split('\n')
+    if lines and lines[-1] == '':
+        lines.pop()
+    return [line.rstrip('\r') for line in lines]
+
+
+def _new_probe_container_name():
+    return 'vwp-probe-' + secrets.token_hex(8)
+
+
+def _check_remote_dependents(parser, target_name, verb='删除'):
+    reference = re.compile(r'(?<![A-Za-z0-9_.-])' + re.escape(target_name) + r':')
+    for section in parser.sections():
+        if section != target_name and any(reference.search(parser[section].get(key, '')) for key in ('remote', 'upstreams', 'remotes')):
+            raise ValueError('存储 ' + section + ' 引用了原连接，请先调整依赖后再' + verb + '。')
+
+
+def _uses_local_remote(parser, args):
+    stack = []
+    for arg in args:
+        if isinstance(arg, str) and ':' in arg and not arg.startswith(('-', '/')):
+            stack.append(arg.split(':', 1)[0])
+    visited = set()
+    while stack:
+        rname = stack.pop()
+        if not rname or rname in visited or rname not in parser:
+            continue
+        visited.add(rname)
+        section = parser[rname]
+        if section.get('type', '').lower() == 'local':
+            return True
+        for key in ('remote', 'upstreams', 'remotes'):
+            raw = section.get(key, '')
+            if raw:
+                stack.extend(re.findall(r'(?<![A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9_.-]{0,63}):', raw))
+    return False
+
+
+def _inspect_container_status(name):
+    try:
+        probe = subprocess.run(['docker', 'inspect', '--format', '{{.State.Status}}', name], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError('无法确认容器 %s 的运行状态，请检查 Docker 后重试。' % name) from None
+    if probe.returncode != 0:
+        stderr = getattr(probe, 'stderr', '') or ''
+        if re.search(r'no such (?:object|container)', stderr, re.I):
+            return None
+        raise ValueError('无法确认容器 %s 的运行状态，请检查 Docker 后重试。' % name)
+    status = (probe.stdout or '').strip().lower()
+    if not status:
+        raise ValueError('容器 %s 的运行状态无法识别。' % name)
+    return status
+
+
+def _live_backup_remotes():
+    from backup_targets import active_from_env, running as container_running
+    if not container_running('vaultwarden-backup'):
+        return set()
+    try:
+        probe = subprocess.run(['docker', 'inspect', '--format', '{{json .Config.Env}}', 'vaultwarden-backup'], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError('无法确认运行中备份容器的环境变量，请稍后重试。') from None
+    if probe.returncode != 0:
+        stderr = getattr(probe, 'stderr', '') or ''
+        if re.search(r'no such (?:object|container)', stderr, re.I):
+            return set()
+        raise ValueError('无法确认运行中备份容器的环境变量，请稍后重试。')
+    try:
+        values = json.loads(probe.stdout)
+        if not isinstance(values, list):
+            raise ValueError()
+        env = dict(item.split('=', 1) for item in values if isinstance(item, str) and '=' in item)
+    except (ValueError, TypeError):
+        raise ValueError('无法解析运行中备份容器的环境变量，请稍后重试。') from None
+    return {row['name'] for row in active_from_env(env)}
+
+
+def _is_exclusive_vw_caddyfile(contents):
+    if not isinstance(contents, str) or not contents.strip():
+        return False
+    lines = []
+    for raw in _split_lines_lf(contents):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped == '# BEGIN VW_MANAGED' or stripped.startswith('# BEGIN VW_MANAGED ') or stripped == '# END VW_MANAGED' or stripped.startswith('# END VW_MANAGED '):
+            lines.append(stripped)
+            continue
+        if stripped.startswith('#'):
+            continue
+        code = stripped
+        in_quote = None
+        for idx, ch in enumerate(stripped):
+            if ch in ('"', "'") and (idx == 0 or stripped[idx - 1] != '\\'):
+                if in_quote is None:
+                    in_quote = ch
+                elif in_quote == ch:
+                    in_quote = None
+            elif ch == '#' and in_quote is None and idx > 0 and stripped[idx - 1].isspace():
+                code = stripped[:idx].rstrip()
+                break
+        if not code:
+            continue
+        if re.search(r'(?:^|[\s{;])import(?:\s|$)', code):
+            return False
+        lines.append(code)
+    if not lines:
+        return False
+    expected_host = None
+    if lines[0].startswith('# BEGIN VW_MANAGED'):
+        if len(lines) < 5 or not lines[0].startswith('# BEGIN VW_MANAGED ') or not lines[-1].startswith('# END VW_MANAGED '):
+            return False
+        begin_host = lines[0][len('# BEGIN VW_MANAGED '):].strip()
+        end_host = lines[-1][len('# END VW_MANAGED '):].strip()
+        if not begin_host or begin_host != end_host:
+            return False
+        expected_host = begin_host
+        lines = lines[1:-1]
+    if any(line.startswith('# BEGIN VW_MANAGED') or line.startswith('# END VW_MANAGED') for line in lines):
+        return False
+    if len(lines) < 3 or lines[-1] != '}':
+        return False
+    header = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?)\s*\{', lines[0])
+    if not header:
+        return False
+    if expected_host is not None and header.group(1) != expected_host:
+        return False
+    body = lines[1:-1]
+    if len(body) == 1 and re.fullmatch(r'reverse_proxy\s+vaultwarden:80', body[0]):
+        return True
+    if len(body) >= 2 and re.fullmatch(r'reverse_proxy\s+vaultwarden:80\s*\{', body[0]) and body[-1] == '}':
+        return all(
+            re.fullmatch(r'header_up\s+[A-Za-z0-9_-]+\s+(?:[A-Za-z0-9_.:/-]+|\{[A-Za-z0-9_.]+\})', item)
+            for item in body[1:-1]
+        )
+    return False
 
 
 def parser_for(path, strict=True):
@@ -51,7 +204,7 @@ def remote_child(name, directory, filename):
 
 
 def safe_relative(name):
-    if not isinstance(name, str) or not name or name.startswith('/') or '\\' in name or any(ord(c) < 32 for c in name) or '..' in Path(name).parts:
+    if not isinstance(name, str) or not name or name.startswith('/') or '\\' in name or _has_bad_control(name) or '..' in Path(name).parts:
         raise ValueError('文件路径不正确。')
     return name
 
@@ -137,7 +290,10 @@ class OperationsMixin:
                     raise ValueError('请填写服务商提供的安装 ID。')
                 updates = {'PUSH_ENABLED': 'true', 'PUSH_INSTALLATION_ID': identifier}
                 if data.get('key'):
-                    updates['PUSH_INSTALLATION_KEY'] = secret_text(data['key'], '推送密钥')
+                    push_key = secret_text(data['key'], '推送密钥')
+                    if _has_bad_control(push_key):
+                        raise ValueError('推送密钥格式不正确。')
+                    updates['PUSH_INSTALLATION_KEY'] = push_key
                 elif not read_vars(env_file).get('PUSH_INSTALLATION_KEY'):
                     raise ValueError('首次开启请填写推送密钥。')
                 update_vars(env_file, updates)
@@ -152,9 +308,12 @@ class OperationsMixin:
             if not enabled:
                 self.remove_env_keys(bk_file, ('MAIL_SMTP_ENABLE','MAIL_TO','MAIL_WHEN_SUCCESS','MAIL_WHEN_FAILURE','MAIL_FORCE_THREAD','MAIL_SMTP_VARIABLES'))
                 return
-            to = text(data.get('MAIL_TO',''), '收件邮箱')
-            sender = text(data.get('from',''), '发件邮箱')
-            if not all(re.fullmatch(r'[^\s@<>"`\\;|&()]+@[^\s@<>"`\\;|&()]+\.[^\s@<>"`\\;|&()]+', v) for v in (to,sender)):
+            raw_to, raw_sender = data.get('MAIL_TO',''), data.get('from','')
+            if (isinstance(raw_to,str) and _has_bad_control(raw_to)) or (isinstance(raw_sender,str) and _has_bad_control(raw_sender)):
+                raise ValueError('请填写正确的收件与发件邮箱。')
+            to = text(raw_to, '收件邮箱')
+            sender = text(raw_sender, '发件邮箱')
+            if not all(re.fullmatch(r'(?!-)[^\s@<>"`\\;|&()]+@[^\s@<>"`\\;|&()]+\.[^\s@<>"`\\;|&()]+', v) for v in (to,sender)):
                 raise ValueError('请填写正确的收件与发件邮箱。')
             host = text(data.get('host',''), 'SMTP 主机')
             if not re.fullmatch(r'[A-Za-z0-9.-]+',host):
@@ -166,12 +325,20 @@ class OperationsMixin:
             old = read_vars(bk_file)
             password = data.get('password','')
             if not password:
-                parts = shlex.split(old.get('MAIL_SMTP_VARIABLES',''))
+                try:
+                    parts = shlex.split(old.get('MAIL_SMTP_VARIABLES',''))
+                except ValueError:
+                    raise ValueError('原有邮件 SMTP 参数格式不正确，请重新填写邮箱授权码。') from None
                 for token in parts:
                     if token.startswith('smtp-auth-password='):
                         password = token.split('=',1)[1]
             password = secret_text(password, '邮箱授权码')
-            user = text(data.get('user',''), '邮箱账号')
+            raw_user = data.get('user','')
+            if isinstance(raw_user,str) and _has_bad_control(raw_user):
+                raise ValueError('邮箱账号或授权码格式不正确。')
+            user = text(raw_user, '邮箱账号')
+            if _has_bad_control(password):
+                raise ValueError('邮箱账号或授权码格式不正确。')
             flags = ['-S smtp-use-starttls'] if security=='starttls' else []
             options = {'smtp': ('smtps' if security=='ssl' else 'smtp')+'://'+host+':'+str(port),
                 'smtp-auth':'login','smtp-auth-user':user,'smtp-auth-password':password,'from':sender}
@@ -192,7 +359,7 @@ class OperationsMixin:
         from manager import write_private
         original=path.read_text()
         write_private(path.with_name(path.name+'.panel-backup'),original)
-        write_private(path,'\n'.join(line for line in original.splitlines() if line.split('=',1)[0] not in keys)+'\n')
+        write_private(path,'\n'.join(line for line in _split_lines_lf(original) if line.split('=',1)[0] not in keys)+'\n')
 
     def remote_config(self,name):
         if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',name) or name.upper()=='DEFAULT':raise ValueError('请选择有效的存储名称。')
@@ -226,16 +393,20 @@ class OperationsMixin:
             if not isinstance(target,str) or not re.fullmatch(r'[a-f0-9]{12,64}',target):raise ValueError('请选择检测到的 NPM。')
             email=text(data.get('email',''),'NPM 管理邮箱')
             if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email):raise ValueError('请输入有效的 NPM 管理邮箱。')
-            return {'target':target,'email':email,'password':secret_text(data.get('password',''),'NPM 管理密码')}
+            return {'target':target,'email':email,'password':secret_text(data.get('password',''),'NPM 管理密码'),'replace':bool(data.get('replace',False))}
 
         if action in ('restore','remove-services','remote-delete','remote-file-delete','backup-file-delete'):
             expected = {'restore':'RESTORE','remove-services':'DELETE','remote-delete':'DELETE','remote-file-delete':'DELETE','backup-file-delete':'DELETE'}[action]
             if data.get('confirmation') != expected:
                 raise ValueError('请填写 '+expected+' 以确认操作。')
-        if action in ('restore','remote-download','remote-file-delete','backup-file-delete'):
+        if action == 'restore':
             payload['file']=safe_relative(data.get('file'))
-            if not payload['file'].lower().endswith(('.zip','.7z')):
+            if not payload['file'].lower().endswith(ARCHIVE_EXTENSIONS):
                 raise ValueError('请选择 zip 或 7z 备份。')
+        elif action in ('remote-download','remote-file-delete','backup-file-delete'):
+            payload['file']=safe_relative(data.get('file'))
+            if not payload['file'].lower().endswith(BACKUP_FILE_EXTENSIONS):
+                raise ValueError('请选择受支持的备份文件（zip、7z、sqlite3、json、tar、tar.gz、tgz）。')
         if action == 'restore':
             value=data.get('password','');text(value,'备份密码',1024);payload['password']=value
         if action == 'proxy-logs' and data.get('proxy_id'):
@@ -270,14 +441,35 @@ class OperationsMixin:
         if action=='remote-wizard':
             if not isinstance(data.get('guided',False),bool):raise ValueError('推荐设置选项不正确。')
             if not isinstance(data.get('set_target',False),bool):raise ValueError('备份目标选项不正确。')
-            directory=text(data.get('directory',''),'备份保存目录',512)
-            if '..' in Path(directory).parts or any(ord(c)<32 for c in directory):raise ValueError('备份保存目录不正确。')
+            raw_dir=data.get('directory','')
+            if isinstance(raw_dir,str) and _has_bad_control(raw_dir):raise ValueError('备份保存目录不正确。')
+            directory=text(raw_dir,'备份保存目录',512)
+            if '..' in Path(directory).parts or _has_bad_control(directory):raise ValueError('备份保存目录不正确。')
             if data.get('set_target') and not directory:raise ValueError('请填写备份保存目录。')
-            payload['directory']=directory
-            payload['set_target']=data.get('set_target',False)
             kind=text(data.get('type',''),'云盘类型')
             if not re.fullmatch(r'[a-z][a-z0-9_]{0,40}',kind):
                 raise ValueError('请选择存储类型。')
+            if data.get('set_target'):
+                if kind=='s3':
+                    bucket=directory.strip('/').split('/',1)[0]
+                    if not bucket or not re.fullmatch(r'[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]',bucket):
+                        raise ValueError('S3/R2 保存目录必须以有效的 Bucket 名称开头。')
+                elif kind=='local':
+                    if not directory.startswith('/'):
+                        raise ValueError('本机目录请使用绝对路径。')
+                    from backup_result import STORE, retained_directory
+                    cleaned=('/'+'/'.join(part for part in Path(directory).parts if part not in ('/','//'))).rstrip('/') or '/'
+                    directory=retained_directory(cleaned)
+                    if directory!=STORE and not directory.startswith(STORE+'/'):
+                        raise ValueError('本机备份目录必须位于 /vwp/backups 下（备份容器仅默认挂载 ./backups:/vwp/backups），否则容器重建后备份将丢失。')
+                _,backup_dir=self.paths()
+                if (backup_dir/'backup.env').exists():
+                    from backup_targets import read as read_targets
+                    existing_targets=read_targets(self)
+                    if not any(item['name']==payload['name'] and item['directory']==directory for item in existing_targets) and len(existing_targets)>=20:
+                        raise ValueError('备份目标最多 20 个，请先在备份设置中移除一个。')
+            payload['directory']=directory
+            payload['set_target']=data.get('set_target',False)
             payload['type']=kind
         if action in ('remote-check','remote-list','remote-download','remote-file-delete'):
             payload['directory']=self.remote_directory(payload['name'],data.get('directory',''))
@@ -287,6 +479,7 @@ class OperationsMixin:
         from manager import read_vars,text
         _,backup=self.paths();parser=parser_for(backup/'vw-backup-config/rclone/rclone.conf')
         if name not in parser:raise ValueError('指定的存储不存在，请刷新后重新选择。')
+        if isinstance(requested,str) and _has_bad_control(requested):raise ValueError('远程目录不正确。')
         directory=text(requested,'远程目录')
         if not directory:
             env=read_vars(backup/'backup.env')
@@ -299,13 +492,13 @@ class OperationsMixin:
         if not directory:
             if is_s3:raise ValueError('请填写 Bucket/目录，或先在备份设置中保存此存储的目标目录。')
             directory='/vwp/backups/archive' if parser[name].get('type','')=='local' else '/'
-        if '..' in Path(directory).parts or any(ord(c)<32 for c in directory):raise ValueError('远程目录不正确。')
+        if '..' in Path(directory).parts or _has_bad_control(directory):raise ValueError('远程目录不正确。')
         return directory.lstrip('/') if is_s3 else directory
 
     def local_backup_mounts(self):
-        app,backup=self.paths();mounts=[]
-        for path,target in ((backup/'backups','/bitwarden/backup'),(backup/'backups','/vwp/backups'),(app/'data','/bitwarden/data')):
-            if path.is_dir():mounts+=['-v',str(path)+':'+target+':ro']
+        _,backup=self.paths();mounts=[]
+        path=backup/'backups'
+        if path.is_dir():mounts+=['-v',str(path)+':/vwp/backups:ro']
         return mounts
 
     def compose(self, folder, *args):
@@ -373,17 +566,21 @@ class OperationsMixin:
         # Trial against a candidate config; surface a redacted rclone error instead of a generic failure.
         from environment import sensitive
         secrets=list(secrets)
-        for section in parser_for(config_file, strict=False).values():
+        parsed=parser_for(config_file, strict=False)
+        for section in parsed.values():
             secrets.extend(value for key,value in section.items() if sensitive(key.upper(),value) or key.lower()=='pass')
-        extra_mounts=self.local_backup_mounts()
+        extra_mounts=self.local_backup_mounts() if _uses_local_remote(parsed,args) else []
         if download_dir is not None:extra_mounts+=['-v',str(download_dir)+':/download']
+        container_name=_new_probe_container_name()
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             try:
-                result=subprocess.run(['docker','run','--rm',
+                result=subprocess.run(['docker','run','--rm','--name',container_name,
                     '-v',str(config_file)+':/config/rclone/rclone.conf:ro',*extra_mounts,
                     '--entrypoint','rclone','ttionya/vaultwarden-backup:latest',*args],
                     stdout=output,stderr=errors,timeout=300)
             except subprocess.TimeoutExpired:
+                try:subprocess.run(['docker','rm','-f',container_name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+                except (OSError,subprocess.TimeoutExpired):pass
                 raise ValueError(label+' 连接超时，请检查服务器网络后重试。')
             output.seek(0);errors.seek(0)
             if result.returncode:
@@ -410,7 +607,10 @@ class OperationsMixin:
                 else:
                     summary='请求未完成，请查看失败详情。'+((' '+hint) if hint else '')
                 raise ValueError(label+' '+summary)
-            return output.read().decode('utf-8','replace')
+            raw_output=output.read(MAX_PROBE_OUTPUT_BYTES+1)
+            if len(raw_output)>MAX_PROBE_OUTPUT_BYTES:
+                raise ValueError(label+' 返回内容超过 8 MiB 上限，请缩小目录范围后重试。')
+            return raw_output.decode('utf-8','replace')
 
     def read_logs(self, service, proxy_id=''):
         """Read-only log query that never acquires the exclusive operation lock or overwrites background tasks."""
@@ -591,6 +791,8 @@ class OperationsMixin:
             if env.get('MAIL_SMTP_ENABLE')!='true':raise ValueError('请先启用并保存备份邮件通知。')
             mail_to=env.get('MAIL_TO','').strip()
             if not mail_to:raise ValueError('请先填写并保存收件邮箱。')
+            if mail_to.startswith('-') or _has_bad_control(mail_to):
+                raise ValueError('收件邮箱格式不正确，请重新保存邮件通知设置。')
             try:
                 smtp_tokens=shlex.split(env.get('MAIL_SMTP_VARIABLES',''))
             except ValueError:
@@ -624,6 +826,9 @@ class OperationsMixin:
         if action=='remote-delete':
             if any(t['name']==name for t in self.extended_config()['targets']):
                 raise ValueError('此存储仍是备份目标，请先修改备份目标再删除。')
+            _check_remote_dependents(parser,name,verb='删除')
+            if name in _live_backup_remotes():
+                raise ValueError('运行中的备份容器仍在使用此存储，请先重启并应用备份配置后再删除。')
             write_private(remote_file.with_name('rclone.conf.panel-backup'),remote_file.read_text())
             self.rc('config/delete',{'name':name},backup/'vw-backup-config')
             self.forget_preset_target(name)
@@ -653,7 +858,7 @@ class OperationsMixin:
                 files=[]
                 for row in rows:
                     path=row.get('Path','')
-                    if row.get('IsDir') or not path.lower().endswith(('.zip','.7z')):continue
+                    if row.get('IsDir') or not path.lower().endswith(BACKUP_FILE_EXTENSIONS):continue
                     try:
                         safe_relative(path)
                     except ValueError:
@@ -664,16 +869,30 @@ class OperationsMixin:
         if action=='remote-file-delete':
             if data.get('confirmation')!='DELETE':raise ValueError('请先确认删除该备份文件。')
             filename=safe_relative(data.get('file'))
-            if not filename.lower().endswith(('.zip','.7z')):raise ValueError('只能删除 ZIP / 7z 备份文件。')
+            if not filename.lower().endswith(BACKUP_FILE_EXTENSIONS):raise ValueError('只能删除受支持的备份文件。')
             if parser[name].get('type','').lower()=='local':raise ValueError('此处仅删除远程备份，不处理本机目录。')
             self.rclone_probe(['deletefile',remote_child(name,directory,filename)],remote_file,label='删除远程备份')
             self.job['result']={'remote_deleted':{'name':name,'directory':directory,'file':filename}}
             self.emit('所选远程备份已删除，已下载到服务器的副本保留。');return
         if action=='remote-download':
-            safe_relative(data['file'])
+            if parser[name].get('type','').lower()=='local':raise ValueError('此处仅下载远程备份，本机目录文件无需下载。')
+            filename=safe_relative(data['file'])
+            base_name=Path(filename).name
+            if len(base_name.encode('utf-8'))>240:raise ValueError('备份文件名过长（超过 240 字节），无法下载到服务器。')
             folder=backup/'backups'/'downloaded';folder.mkdir(parents=True,exist_ok=True,mode=0o700)
-            file=folder/(secrets.token_hex(4)+'-'+Path(data['file']).name)
-            try:self.rclone_probe(['copyto',remote_child(name,directory,data['file']),'/download/'+file.name],remote_file,label='下载备份',download_dir=folder)
+            remote_path=remote_child(name,directory,filename)
+            size=None
+            try:
+                stat_raw=self.rclone_probe(['lsjson','--stat',remote_path],remote_file,label='检查远程备份')
+                stat_info=json.loads(stat_raw) if stat_raw.strip() else {}
+                if isinstance(stat_info,dict):size=stat_info.get('Size')
+            except (ValueError,TypeError):
+                size=None
+            if isinstance(size,int) and not isinstance(size,bool) and size>=0:
+                if size+DOWNLOAD_HEADROOM_BYTES>shutil.disk_usage(folder).free:
+                    raise ValueError('服务器磁盘剩余空间不足，无法下载该备份文件（需至少预留 256 MiB 缓冲空间）。')
+            file=folder/(secrets.token_hex(4)+'-'+base_name)
+            try:self.rclone_probe(['copyto',remote_path,'/download/'+file.name],remote_file,label='下载备份',download_dir=folder)
             except Exception:
                 file.unlink(missing_ok=True);raise
             self.job['result']={'downloaded_file':'downloaded/'+file.name}
@@ -693,12 +912,12 @@ class OperationsMixin:
         if data.get('original_name') and source not in parser:raise ValueError('原存储已不存在，请刷新列表后重新编辑。')
         if renamed and name in parser:raise ValueError('这个存储名称已被使用，请换一个名称。')
         if renamed:
-            reference=re.compile(r'(?<![A-Za-z0-9_.-])'+re.escape(source)+r':')
-            for section in parser.sections():
-                if section!=source and any(reference.search(parser[section].get(key,'')) for key in ('remote','upstreams','remotes')):
-                    raise ValueError('存储 '+section+' 引用了原连接，请先调整依赖后再改名。')
+            _check_remote_dependents(parser,source,verb='改名')
         existing=dict(parser[source]) if source in parser else {}
         prior_targets=[dict(item) for item in self.extended_config()['targets']]
+        will_apply_targets=(backup/'backup.env').exists() and (data.get('set_target') or (renamed and any(item['name']==source for item in prior_targets)))
+        if renamed and not will_apply_targets and source in _live_backup_remotes():
+            raise ValueError('运行中的备份容器仍在使用存储 '+source+'，请先重启并应用备份配置后再改名。')
         desired_targets=[dict(item,name=name) if renamed and item['name']==source else dict(item) for item in prior_targets]
         if existing and existing.get('type','').lower()!=preset['type'].lower():
             raise ValueError('同名存储已存在且类型不同，请更换存储名称。')
@@ -755,16 +974,21 @@ class OperationsMixin:
         lines,managed=config_lines(preset_id,values,obscured)
         for key,value in existing.items():
             if key in managed or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',key):continue
-            if any(ord(c)<32 for c in value):continue
+            if _has_bad_control(value):continue
             lines.append('%s = %s'%(key,value))
         block='[%s]\n%s\n'%(name,'\n'.join(lines))
-        candidate=re.sub(r'(?ms)^\[%s\]\s*\n.*?(?=^\[|\Z)'%re.escape(source),'',original).strip('\n')
+        candidate=re.sub(r'(?ms)^\[%s\][^\n]*(?:\n|\Z).*?(?=^\[|\Z)'%re.escape(source),'',original).strip('\n')
         if candidate:candidate+='\n\n'
         candidate+=block
         directory=target_dir(preset_id,values)
         if data.get('set_target') and (backup/'backup.env').exists():
             targets=desired_targets
-            if not any(item['name']==name for item in targets) and len(targets)>=20:
+            matches_existing=any(
+                (item['name']==name and item['directory']==directory)
+                or (item['name']==name and item.get('enabled'))
+                for item in targets
+            )
+            if not matches_existing and len(targets)>=20:
                 raise ValueError('备份目标最多 20 个，请先在备份设置中移除一个。')
         with tempfile.TemporaryDirectory(dir=self.state) as folder:
             trial=Path(folder)/'rclone.conf'
@@ -784,12 +1008,18 @@ class OperationsMixin:
         if latest!=original:
             raise ValueError('远程配置在验证期间发生变化，请重新提交，避免覆盖其他修改。')
         env_file=backup/'backup.env'
+        should_apply=env_file.exists() and (data.get('set_target') or (renamed and any(item['name']==source for item in prior_targets)))
+        if should_apply:
+            from backup_result import prepare_storage
+            prepare_storage(self)
+            prior_targets=[dict(item) for item in self.extended_config()['targets']]
+            desired_targets=[dict(item,name=name) if renamed and item['name']==source else dict(item) for item in prior_targets]
         env_original=env_file.read_text() if env_file.exists() else None
         if config.exists():write_private(config.with_name('rclone.conf.panel-backup'),original)
         updated=False
         try:
             write_private(config,candidate)
-            if env_original is not None and (data.get('set_target') or renamed and any(item['name']==source for item in prior_targets)):
+            if env_original is not None and should_apply:
                 targets=desired_targets
                 if data.get('set_target'):
                     index=next((i for i,item in enumerate(targets) if item['name']==name and item['directory']==directory),None)
@@ -897,8 +1127,10 @@ class OperationsMixin:
                         wizard['oauth_args']=args
                         browser={'provider':PROVIDERS[wizard['type']][0]}
                         option['Help']='点击生成授权链接，在服务商页面同意后，把返回地址粘贴回面板。无需安装 Rclone 或运行命令。'
-                self.job['result']={'wizard_id':wizard['id'],'question':option,'error':value.get('Error','')}
-                if browser:self.job['result']['oauth_available']=browser
+                result={'wizard_id':wizard['id'],'question':option,'error':value.get('Error','')}
+                if browser:result['oauth_available']=browser
+                with self.mutex:
+                    self.job['result']=result
                 self.emit('请在远程存储页面继续填写配置问题。')
             else:
                 try:
@@ -927,7 +1159,9 @@ class OperationsMixin:
                     if directory:
                         try:self.remember_preset_target(wizard['name'],directory)
                         except OSError:self.emit('存储已保存，但浏览目录未能记录；下次浏览时需重新填写目录。')
-                    self.job['result']={'wizard_id':wizard['id'],'done':True,'storage_saved':{'name':wizard['name'],'label':'存储','directory':directory,'verified':False,'target_updated':updated,'target_applied':updated and self.application_state()['backup']=='applied'}}
+                    result={'wizard_id':wizard['id'],'done':True,'storage_saved':{'name':wizard['name'],'label':'存储','directory':directory,'verified':False,'target_updated':updated,'target_applied':updated and self.application_state()['backup']=='applied'}}
+                    with self.mutex:
+                        self.job['result']=result
                     self.emit('存储连接与备份目标已保存，目录：'+directory if updated else '存储连接已保存；已有备份目标保持不变。')
                 finally:
                     shutil.rmtree(wizard['folder'],ignore_errors=True)
@@ -964,9 +1198,13 @@ class OperationsMixin:
                 '--entrypoint','sh','ttionya/vaultwarden-backup:latest','-c',script],data['password']+'\n',secret=True)
             if any(p.is_symlink() for p in staging.rglob('*')):raise ValueError('备份包含链接，已拒绝恢复。')
             # Backup images may place attachments/sends/RSA material in nested tar files.
-            for nested in list(staging.rglob('*.tar'))+list(staging.rglob('*.tar.gz')):
+            nested_archives=sorted(
+                p for p in staging.rglob('*')
+                if p.name.lower().endswith(NESTED_TAR_EXTENSIONS) and (p.is_file() or p.is_symlink())
+            )
+            for nested in nested_archives:
                 if nested.is_symlink():raise ValueError('备份包含不支持的链接。')
-                with tarfile.open(nested) as tar:
+                with tarfile.open(nested,'r:*') as tar:
                     for member in tar:
                         raw=member.name
                         while raw.startswith('./'):raw=raw[2:]
@@ -983,23 +1221,52 @@ class OperationsMixin:
                             with tar.extractfile(member) as src, target.open('wb') as dst:shutil.copyfileobj(src,dst)
                 nested.unlink()
             if any(p.is_symlink() for p in staging.rglob('*')):raise ValueError('备份包含链接，已拒绝恢复。')
-            databases=sorted(list(staging.rglob('db.sqlite3'))+list(staging.rglob('db.*.sqlite3')),key=lambda p:len(p.parts))
+            databases=[
+                p for p in staging.rglob('*.sqlite3')
+                if p.is_file() and (p.name=='db.sqlite3' or p.name.startswith('db.'))
+            ]
+            databases.sort(key=lambda p:p.name,reverse=True)
+            databases.sort(key=lambda p:(len(p.parts),0 if p.name=='db.sqlite3' else 1))
             if not databases:raise ValueError('备份内未找到 db.sqlite3，原数据未修改。')
             database=databases[0]
             with contextlib.closing(sqlite3.connect('file:'+quote(str(database),safe='/')+'?mode=ro',uri=True)) as conn:
                 if conn.execute('pragma quick_check').fetchone()[0]!='ok':raise ValueError('备份数据库校验失败。')
             source=database.parent
             if database.name!='db.sqlite3':database.rename(source/'db.sqlite3')
+            for extra_db in source.glob('db.*.sqlite3'):
+                if extra_db.is_file() and extra_db.name!='db.sqlite3':
+                    extra_db.unlink()
             if not (source/'config.json').exists():
                 configs=sorted(source.glob('config.*.json'))
                 if configs:configs[-1].rename(source/'config.json')
+            if not (source/'rsa_key.pem').exists():
+                rsa_pems=sorted(
+                    p for p in source.iterdir()
+                    if p.is_file() and (
+                        (p.name.startswith('rsa_key.') and p.name.endswith('.pem') and p.name!='rsa_key.pub.pem')
+                        or (p.name.startswith('rsakey.') and p.name.endswith('.pem') and not p.name.endswith('.pub.pem'))
+                    )
+                )
+                if rsa_pems:
+                    rsa_pems[-1].rename(source/'rsa_key.pem')
+                    for stale_key in rsa_pems[:-1]:stale_key.unlink(missing_ok=True)
+                elif not (source/'rsa_key').exists():
+                    rsa_raw=sorted(
+                        p for p in source.iterdir()
+                        if p.is_file() and (
+                            (p.name.startswith('rsakey.') and not p.name.endswith(('.pub','.pub.pem','.pub.der')))
+                            or re.fullmatch(r'rsa_key\.[0-9][0-9_-]*',p.name)
+                        )
+                    )
+                    if rsa_raw:
+                        rsa_raw[-1].rename(source/'rsa_key')
+                        for stale_key in rsa_raw[:-1]:stale_key.unlink(missing_ok=True)
             restored_size=sum(p.stat().st_size for p in source.rglob('*') if p.is_file())
             if restored_size+512*1024**2>shutil.disk_usage(app).free:raise ValueError('没有足够空间复制恢复数据。')
-            running=subprocess.run(['docker','inspect','--format','{{.State.Running}}','vaultwarden-backup'],capture_output=True,text=True,timeout=10)
-            backup_was_running=running.returncode==0 and running.stdout.strip()=='true'
-            vault_probe=subprocess.run(['docker','inspect','--format','{{.State.Running}}','vaultwarden'],capture_output=True,text=True,timeout=10)
-            vault_exists=vault_probe.returncode==0
-            vault_was_running=vault_exists and vault_probe.stdout.strip()=='true'
+            backup_status=_inspect_container_status('vaultwarden-backup')
+            backup_was_running=backup_status in ACTIVE_CONTAINER_STATES
+            vault_status=_inspect_container_status('vaultwarden')
+            vault_was_running=vault_status in ACTIVE_CONTAINER_STATES
             stopped=False; backup_stopped=False; replacing=False
             try:
                 if backup_was_running:
@@ -1009,16 +1276,30 @@ class OperationsMixin:
                 if live.exists():live.rename(old);moved=True
                 replacing=True
                 shutil.copytree(source,live)
+                os.chmod(live,0o700)
+                for item in live.iterdir():
+                    if item.is_file() and (item.name in ('db.sqlite3','db.sqlite3-wal','db.sqlite3-shm','config.json') or item.name.startswith('rsa_key')):
+                        os.chmod(item,0o600)
                 self._command(self.compose(app,'up','-d'))
                 result=self._command(['docker','inspect','--format','{{.State.Running}}','vaultwarden'])
                 if result.strip()!='true':raise ValueError('恢复后容器未保持运行。')
             except Exception:
+                can_restart=stopped
                 if replacing:
                     try:self._command(['docker','stop','vaultwarden'])
                     except Exception:pass
-                    if live.exists():live.rename(app/('data.failed-restore-'+secrets.token_hex(5)))
-                    if moved:old.rename(live)
-                if stopped:
+                    try:
+                        after_status=_inspect_container_status('vaultwarden')
+                        still_active=after_status in ACTIVE_CONTAINER_STATES
+                    except ValueError:
+                        still_active=True
+                    if still_active:
+                        can_restart=False
+                        self.emit('回滚中止：无法确认 vaultwarden 容器已停止，未重命名当前数据目录。'+('恢复前数据保留在：'+str(old) if moved else ''))
+                    else:
+                        if live.exists():live.rename(app/('data.failed-restore-'+secrets.token_hex(5)))
+                        if moved:old.rename(live)
+                if can_restart:
                     try:self._command(self.compose(app,'up','-d'))
                     except Exception:pass
                 raise
@@ -1026,16 +1307,66 @@ class OperationsMixin:
                 if backup_stopped:
                     try:self._command(['docker','start','vaultwarden-backup'])
                     except Exception:pass
+            try:
+                proxy_dir=self.proxy_folder()
+                proxy_kind=self.proxy_settings().get('kind') if proxy_dir else ''
+            except (OSError,ValueError,AttributeError):
+                proxy_dir=None;proxy_kind=''
+            if proxy_dir and proxy_kind=='nginx':
+                try:
+                    if _inspect_container_status('nginx')=='running':
+                        self._command(['docker','exec','nginx','nginx','-s','reload'])
+                except Exception:
+                    pass
             self.emit('恢复完成。恢复前数据保留在：'+str(old) if moved else '恢复完成。')
         finally:
             shutil.rmtree(staging,ignore_errors=True)
+
+    def _clear_unprotected_npm_panel_route(self):
+        from manager import write_private
+        panel_file=self.state/'panel.json'
+        if not panel_file.is_file():return
+        try:cfg=json.loads(panel_file.read_text())
+        except (OSError,ValueError):return
+        if not isinstance(cfg,dict):return
+        route=cfg.get('panel_route')
+        if isinstance(route,dict) and route.get('proxy')=='nginx-proxy-manager' and not route.get('protected'):
+            cfg.pop('panel_route',None)
+            try:write_private(panel_file,json.dumps(cfg,ensure_ascii=False))
+            except OSError:pass
+            tracking=self.state/'panel-npm'
+            if tracking.exists() and not tracking.is_symlink():
+                shutil.rmtree(tracking,ignore_errors=True)
+
+    def _clear_application_scopes(self,scopes):
+        from manager import write_private
+        app_file=self.state/'application.json'
+        if not app_file.is_file():return
+        try:record=json.loads(app_file.read_text())
+        except (OSError,ValueError):
+            app_file.unlink(missing_ok=True);return
+        if not isinstance(record,dict):
+            app_file.unlink(missing_ok=True);return
+        changed=False
+        for item in scopes:
+            if record.pop(item,None) is not None:changed=True
+        if not changed:return
+        try:
+            if record:write_private(app_file,json.dumps(record))
+            else:app_file.unlink(missing_ok=True)
+        except OSError:pass
 
     def remove_services(self,data):
         app,backup=self.paths()
         scope=data['scope'];delete=data['delete_data']
         managed_proxy=self.proxy_folder() if data.get('remove_proxy') else None
         if data.get('remove_proxy') and not managed_proxy:raise ValueError('没有面板安装的 NPM 或 Nginx 可移除。')
-        if managed_proxy and self.proxy_settings().get('kind')=='npm':
+        managed_proxy_kind=''
+        if managed_proxy:
+            try:managed_proxy_kind=self.proxy_settings().get('kind','')
+            except (OSError,ValueError,AttributeError):managed_proxy_kind=''
+        is_managed_npm=bool(managed_proxy and (managed_proxy_kind=='npm' or managed_proxy.name=='npm'))
+        if is_managed_npm:
             panel_file=self.state/'panel.json'
             if panel_file.is_file():
                 try:route=json.loads(panel_file.read_text()).get('panel_route') or {}
@@ -1057,17 +1388,51 @@ class OperationsMixin:
             memory=read_vars(self.memory)
             caddy=Path(memory.get('CADDY_DIR','/nonexistent'))
             if memory.get('CADDY_EXISTS')=='false' and caddy.is_relative_to(root) and not caddy.is_symlink() and (caddy/'docker-compose.yml').exists():
-                # Shared Caddy configuration must be preserved; only a one-site generated file is eligible.
-                contents=(caddy/'Caddyfile').read_text() if (caddy/'Caddyfile').exists() else ''
-                if contents.count('reverse_proxy')==1 and contents.count('{')==1:
+                # Shared Caddy configuration must be preserved; only a strict single-site Vaultwarden block is eligible.
+                caddy_file=caddy/'Caddyfile'
+                contents=caddy_file.read_text() if caddy_file.exists() and not caddy_file.is_symlink() else ''
+                if _is_exclusive_vw_caddyfile(contents):
                     self._command(self.compose(caddy,'down'))
-                    if delete:shutil.rmtree(caddy)
+                    if delete:
+                        try:shutil.rmtree(caddy)
+                        finally:
+                            if self.memory.is_file():
+                                try:self.remove_env_keys(self.memory,('EXISTING_CADDY_ID','CADDY_DIR','CADDY_EXISTS','SKIP_CADDY'))
+                                except OSError:pass
+                else:
+                    self.emit('已保留共享或自定义的 Caddy 配置目录，避免影响其他站点。')
         if managed_proxy:
             self._command(self.compose(managed_proxy,'down'))
             if delete:
-                shutil.rmtree(managed_proxy)
-                if self.memory.is_file():
-                    self.remove_env_keys(self.memory,('PANEL_PROXY_KIND','PANEL_PROXY_DIR'))
-        elif self.proxy_folder():
-            self.emit('已保留面板安装的反代，避免影响其其他站点。')
+                try:
+                    shutil.rmtree(managed_proxy)
+                finally:
+                    if self.memory.is_file():
+                        try:self.remove_env_keys(self.memory,('PANEL_PROXY_KIND','PANEL_PROXY_DIR'))
+                        except OSError:pass
+                    if is_managed_npm:
+                        self._clear_unprotected_npm_panel_route()
+        else:
+            kept_proxy=None
+            try:kept_proxy=self.proxy_folder()
+            except (OSError,ValueError):kept_proxy=None
+            if kept_proxy:
+                self.emit('已保留面板安装的反代，避免影响其其他站点。')
+        self._clear_application_scopes(('backup',) if scope=='backup' else ('core','backup') if scope=='all' else ('core',))
+        if delete and scope in ('backup','all'):
+            (self.state/'storage-targets.json').unlink(missing_ok=True)
+            from browser_oauth import cancel as cancel_oauth
+            cancel_oauth(self)
+            with self.mutex:
+                wizard=getattr(self,'remote_wizard',None)
+                self.remote_wizard=None
+            if isinstance(wizard,dict) and wizard.get('folder'):
+                shutil.rmtree(wizard['folder'],ignore_errors=True)
+        if delete and scope in ('core','all'):
+            existing_npm_dir=self.state/'existing-npm'
+            if existing_npm_dir.exists() and not existing_npm_dir.is_symlink():
+                shutil.rmtree(existing_npm_dir,ignore_errors=True)
+            if self.memory.is_file():
+                try:self.remove_env_keys(self.memory,CORE_TOPOLOGY_KEYS)
+                except OSError:pass
         self.emit('服务已卸载。'+('已删除所选服务的数据目录。' if delete else '已保留全部配置、数据库和备份文件，可重新部署。'))

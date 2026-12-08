@@ -82,7 +82,7 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(env['MAIL_SMTP_VARIABLES'],read_vars(self.manager.paths()[1]/'backup.env')['MAIL_SMTP_VARIABLES'])
         config=self.manager.paths()[1]/'vw-backup-config/rclone/rclone.conf'
         config.write_text(config.read_text()+'\n[CloudTwo]\ntype = webdav\n')
-        self.manager.save('targets',{'targets':[{'name':'BitwardenBackup','directory':'/local'},{'name':'CloudTwo','directory':'/remote'}]})
+        self.manager.save('targets',{'targets':[{'name':'BitwardenBackup','directory':'/vwp/backups/local'},{'name':'CloudTwo','directory':'/remote'}]})
         env=read_vars(self.manager.paths()[1]/'backup.env')
         self.assertEqual(env['RCLONE_REMOTE_NAME_1'],'CloudTwo')
         self.manager.save('notifications',{'MAIL_SMTP_ENABLE':False})

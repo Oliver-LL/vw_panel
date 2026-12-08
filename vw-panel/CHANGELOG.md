@@ -1,5 +1,15 @@
 # 更新日志
 
+## 0.8.5
+
+- **全栈业务逻辑与域名/反代深度加固（修复 `audit_v0.8.4.md` 全部 76 项审计问题）**：
+  - **Caddy 安全与防误删（P0）**：`remove_services` 严格校验 `Caddyfile` 仅包含受管 `vaultwarden:80` 块且无 `import` 指令，杜绝误删共享站点与证书；默认 `Caddyfile`（Web 与 `vw_web.sh`）补充 `header_up X-Real-IP {remote_host}` 修复 Vaultwarden 登录/后台限流绕过与全局封锁风险；`save_core` 改为整行正则精确匹配更新 `Caddyfile` 保留自定义指令，并修复 `EXISTING_CADDY_ID` 过期导致的部署中断。
+  - **NPM / Nginx 托管与面板反代安全**：`configure_npm` 改为保留用户自定义安全加固（`locations`/`access_list_id`/`advanced_config`/`hsts_*`）并全量大小写不敏感查重与漂移校验；托管 NPM 管理口默认改为仅监听 `127.0.0.1:<port>:81`（避免绕过 UFW 暴露明文口）；托管 Nginx 启用 `resolver 127.0.0.11` 动态解析防 502/崩溃循环、`client_max_body_size 525m`、修复 80 端口开放重定向与恢复后重载；NPM 容器重建后支持跨 ID 重绑与 `route-state.json` 迁移，清理过期失效记录并区分 `online` 状态；面板 `configure()` 验证失败自动删除新建孤立 NPM 站点并修正错误提示；`nftables` 支持 drop-in 持久化、按 NPM `source_ip` 精确放行与状态探测，受保护模式下同步在应用层禁用非回环直连 IP。
+  - **域名校验与防锁死**：补齐密码库 ↔ 面板双向规范化同域名碰撞拦截；收紧 `save_core` 与 `Application.domain` FQDN/端口/空白/空凭据校验并规范化 `netloc`；`Secure` Cookie 严格跟随请求协议避免 IP 登录死循环；支持 IPv6 `ThreadingHTTPServer` 与 `vwp port`；修复 `ufw`/`firewalld` 卸载/停用及仅 IPv6 放行掩盖 IPv4 规则问题；容错处理损坏的 `managed.json` 并清理卸载托管 NPM 后残留的未受保护 `panel_route`。
+  - **认证、备份恢复、存储与更新器**：`client_ip()` 合并多行 `X-Forwarded-For`、移除无条件 `X-Real-IP` 回落、IPv6 按 `/64` 聚合并将 `scrypt` 移出全局锁；`local` 本机备份强制限定在 `/vwp/backups` 挂载目录防止容器重建丢数据；`vwp restart/stop` 抢占 `operation.lock`（支持 `--force`）且 `server.py` 优雅退出等待活动任务完成；`restore_archive` 停止 `restarting` 容器、补齐 `.tgz`/`.tar.bz2`/`.tar.xz` 与 `rsa_key.*` 归一化及权限加固；拒绝 Unicode 行分隔符（`U+0085`/`U+2028`/`U+2029`）并按 LF 切分 `.env`；加固 `installer-header.sh` 升级回滚、`updater.py` 损坏/过期 `update.json` 恢复与全程 `install.lock` 协同；补齐日志脱敏（`smtp-auth-password`、`rclone.conf` 密钥与 8192B 跨块重叠）、上传配额/目录校验/启动清理、SFTP/FTP 主机与云元数据 SSRF 校验、远程包装依赖与实时容器环境变量检查、`browser_oauth` 取消竞态、非 ASCII `hmac.compare_digest`、`s-nail --`、以及 Web↔Bash 状态同步。
+- **修复弹窗展开下拉菜单时周期性闪烁**：对 `poll()`（1.5s）、`refreshStatus()`（15s）、`checkPanelUpdates()`（60s）与概览列表/`backup-files` 空态增加内容签名记忆跳过无变化 DOM 重建；`refreshOpenGlassSelect()` 改为就地更新选项不再关闭重开或重播入场动画；暂停隐藏视图与弹窗打开时的背景无限动画。
+- **修复域名/反代前端联动与 `v0.8.2–v0.8.4` 细节回归**：`#proxy` 页补齐 `[data-apply-scope="core"]` 横幅并读取已保存域名；修复 `#external-npm-form` 邮箱无法清空、切反代目标/来源残留 `network` 报 409、部署/退出/刷新后反代与 `/api/settings` 缓存过期、自定义端口手动域名二次编辑失败、概览安全基线字段名错误（`panel_route.origin`/`protected`）、并发请求与过期 `poll()` 竞态、`cancelStorageWizard()` `job_id` 错用、`#core-form` 切模式卡死「未保存」与非基线表单污染 `dirty`、`#preset-form` 重名覆盖确认、以及主题键盘范围/401 关闭菜单/日志滚动误关下拉框等全部细项。
+
 ## 0.8.4
 
 - 升级顶栏右上角「材质」快捷切换为液态玻璃下拉选择菜单（`#theme-quick-menu`）：点击展开全部 3 套外观材质（`Pro Dark · 钛金属液态玻璃` / `iCloud · 冰川浅色液态玻璃` / `Mac Studio · 阳极氧化铝`），附迷你材质色板预览与当前勾选态，支持一步直达切换（不再盲点轮换或闪过浅色主题）及完整键盘导航（`↑`/`↓`/`Home`/`End`/`Enter`/`Esc`）。

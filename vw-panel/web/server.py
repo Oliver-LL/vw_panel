@@ -19,6 +19,7 @@ import re
 import secrets
 import select
 import signal
+import socket
 import struct
 import shutil
 import subprocess
@@ -42,6 +43,62 @@ ACTIONS = {str(i) for i in range(1, 19)}
 PROMPT = '请选择操作 [1-18, q]: '
 LIMIT = 512 * 1024
 TTL = 12 * 3600
+MAX_CONCURRENT_UPLOADS = 2
+UPLOAD_DEADLINE_SECONDS = 1800
+
+
+def _const_eq(a, b):
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    return hmac.compare_digest(a.encode('utf-8'), b.encode('utf-8'))
+
+
+def _rate_limit_key(address):
+    if not isinstance(address, str):
+        return str(address)
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if ip.version == 6 and ip.ipv4_mapped:
+        return str(ip.ipv4_mapped)
+    if ip.version == 6:
+        return str(ipaddress.IPv6Network(f'{ip}/64', strict=False))
+    return str(ip)
+
+
+def _validate_domain_hostname(hostname):
+    if (not hostname or hostname.startswith('.') or hostname.endswith('.')
+            or '..' in hostname or len(hostname) > 253):
+        raise ValueError('请输入有效的 HTTPS 域名（不能使用 IP、localhost 或非法字符）。')
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        raise ValueError('面板域名不能使用 IP 地址，请填写完整域名。')
+    labels = hostname.split('.')
+    if (len(labels) < 2
+            or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels)
+            or not re.fullmatch(r'(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})', labels[-1])):
+        raise ValueError('请输入有效的 HTTPS 域名（例如 panel.example.com）。')
+
+
+def create_http_server(host, port, handler_cls):
+    if ipaddress.ip_address(host).version == 6:
+        class IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+            def server_bind(self):
+                if host == '::':
+                    try:
+                        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                    except OSError:
+                        pass
+                super().server_bind()
+
+        return IPv6ThreadingHTTPServer((host, port), handler_cls)
+    return ThreadingHTTPServer((host, port), handler_cls)
 
 
 class RateLimitError(ValueError):
@@ -63,14 +120,52 @@ def atomic_json(path, value):
 
 
 def valid_origin(value):
-    p = urlsplit(value)
-    if (p.scheme not in ('http', 'https') or not p.hostname or p.username or p.password
-            or p.path not in ('', '/') or p.query or p.fragment or any(c.isspace() for c in value)):
+    if not isinstance(value, str):
         raise ValueError('请输入不带路径的完整地址，例如 https://vw-panel.example.com')
-    port = p.port  # Validate port syntax.
-    host = p.hostname.lower()
-    if ':' in host and not host.startswith('['):
-        host = '[' + host + ']'
+    value = value.strip()
+    if not value or any(c.isspace() for c in value):
+        raise ValueError('请输入不带路径的完整地址，例如 https://vw-panel.example.com')
+    p = urlsplit(value)
+    if (p.scheme not in ('http', 'https') or not p.hostname
+            or p.username is not None or p.password is not None
+            or p.path not in ('', '/') or p.query or p.fragment):
+        raise ValueError('请输入不带路径的完整地址，例如 https://vw-panel.example.com')
+    authority = p.netloc
+    if not authority or '@' in authority or any(c.isspace() for c in authority):
+        raise ValueError('请输入不带路径的完整地址，例如 https://vw-panel.example.com')
+    if authority.startswith('['):
+        bracket_end = authority.find(']')
+        if bracket_end == -1:
+            raise ValueError('请输入不带路径的完整地址，例如 https://vw-panel.example.com')
+        raw_host = authority[1:bracket_end]
+        rest = authority[bracket_end + 1:]
+        if rest:
+            if not rest.startswith(':'):
+                raise ValueError('请输入不带路径的完整地址，例如 https://vw-panel.example.com')
+            raw_port = rest[1:]
+            if not re.fullmatch(r'[0-9]{1,5}', raw_port) or not 1 <= int(raw_port) <= 65535:
+                raise ValueError('端口格式不正确。')
+            port = int(raw_port)
+        else:
+            port = None
+        try:
+            host = '[' + str(ipaddress.IPv6Address(raw_host)) + ']'
+        except ValueError:
+            raise ValueError('请输入不带路径的完整地址，例如 https://vw-panel.example.com') from None
+    else:
+        if '[' in authority or ']' in authority:
+            raise ValueError('请输入不带路径的完整地址，例如 https://vw-panel.example.com')
+        if ':' in authority:
+            raw_host, raw_port = authority.split(':', 1)
+            if not re.fullmatch(r'[0-9]{1,5}', raw_port) or not 1 <= int(raw_port) <= 65535:
+                raise ValueError('端口格式不正确。')
+            port = int(raw_port)
+        else:
+            raw_host = authority
+            port = None
+        if not raw_host:
+            raise ValueError('请输入不带路径的完整地址，例如 https://vw-panel.example.com')
+        host = raw_host.lower()
     default_port = 443 if p.scheme == 'https' else 80
     netloc = host if (port is None or port == default_port) else f'{host}:{port}'
     return f'{p.scheme}://{netloc}'
@@ -210,60 +305,132 @@ class Application:
         self.state_dir = Path(state_dir)
         self.config_path = self.state_dir / 'panel.json'
         self.config = json.loads(self.config_path.read_text())
+        self._config_stat = self._read_config_stat()
         self.terminal = terminal or Terminal(state_dir=self.state_dir)
         self.session_store = SessionStore(self.state_dir, TTL)
         self.sessions = self.session_store.sessions
         self.attempts = collections.OrderedDict()
         self.lock = threading.RLock()
         self.operation_lock = threading.Lock()
+        self.in_flight_upload_bytes = 0
+        self.in_flight_uploads = 0
         self.manager = Manager(self.state_dir)
         self.updates = Updates(self.state_dir)
         self.domain_challenge = None
 
+    def _read_config_stat(self):
+        try:
+            st = self.config_path.stat()
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+
+    def reload_config_if_changed(self):
+        with self.lock:
+            current_stat = self._read_config_stat()
+            if current_stat is None or current_stat == self._config_stat:
+                return
+            try:
+                loaded = json.loads(self.config_path.read_text())
+            except (OSError, ValueError):
+                return
+            if isinstance(loaded, dict):
+                self.config = loaded
+                self._config_stat = current_stat
+
+    def _configured_origins(self):
+        self.reload_config_if_changed()
+        with self.lock:
+            raw_origins = list(self.config.get('origins', []))
+        configured = set()
+        for item in raw_origins:
+            try:
+                configured.add(valid_origin(item))
+            except ValueError:
+                pass
+        return configured
+
     def allowed_origin(self, value):
+        self.reload_config_if_changed()
         try:
             origin = valid_origin(value)
             p = urlsplit(origin)
             port = p.port or (443 if p.scheme == 'https' else 80)
+            with self.lock:
+                cfg = self.config
             configured = set()
-            for item in self.config.get('origins', []):
+            for item in cfg.get('origins', []):
                 try:
                     configured.add(valid_origin(item))
                 except ValueError:
                     pass
-            if origin in configured or origin == 'http://localhost:%s' % self.config['port']:
+            if origin in configured or origin == 'http://localhost:%s' % cfg['port']:
                 return True
-            # Direct IP access works before a domain has been configured.
+            # Direct IP access is limited to loopback once panel_route is protected.
             try:
-                ipaddress.ip_address(p.hostname)
-                return p.scheme == 'http' and port == self.config['port']
+                ip = ipaddress.ip_address(p.hostname)
+                if ip.version == 6 and ip.ipv4_mapped:
+                    ip = ip.ipv4_mapped
+                if (cfg.get('panel_route') or {}).get('protected') is True and not ip.is_loopback:
+                    return False
+                return p.scheme == 'http' and port == cfg['port']
             except ValueError:
                 return False
         except (ValueError, TypeError):
             return False
 
     def allowed_host(self, host):
-        return self.allowed_origin('http://' + host) or self.allowed_origin('https://' + host)
+        if self.allowed_origin('http://' + host) or self.allowed_origin('https://' + host):
+            return True
+        host_norm = normalize_host(host, 'https')
+        if not host_norm or ':' in host_norm:
+            return False
+        for item in self._configured_origins():
+            p = urlsplit(item)
+            if p.scheme == 'https' and p.port not in (None, 443) and p.hostname == host_norm:
+                return True
+        return False
 
     def login(self, password, address):
+        bucket = _rate_limit_key(address)
         now = time.monotonic()
         with self.lock:
-            attempts = [t for t in self.attempts.get(address, []) if now - t < 300]
+            attempts = [t for t in self.attempts.get(bucket, []) if now - t < 300]
             if len(attempts) >= 5:
+                self.attempts[bucket] = attempts
+                self.attempts.move_to_end(bucket)
                 raise RateLimitError('尝试次数过多，请 5 分钟后重试。')
-            self.attempts[address] = attempts
-            self.attempts.move_to_end(address)
+            self.attempts[bucket] = attempts
+            self.attempts.move_to_end(bucket)
             if len(self.attempts) > 1024:
                 self.attempts.popitem(last=False)
             try:
                 credentials = json.loads((self.state_dir / 'credentials.json').read_text())
                 salt, expected_hash = credentials['salt'], credentials['hash']
+                binding = hashlib.sha256(json.dumps({'salt': salt, 'hash': expected_hash}, sort_keys=True).encode()).hexdigest()
             except (OSError, ValueError, KeyError, TypeError):
                 raise ValueError('管理员凭据不可读取，请检查配置后重试。') from None
-            if not hmac.compare_digest(digest(password, salt), expected_hash):
-                attempts.append(now)
+        # Compute scrypt outside self.lock so auth() and other requests are not stalled.
+        try:
+            computed = digest(password, salt)
+        except (ValueError, TypeError):
+            raise ValueError('管理员凭据不可读取，请检查配置后重试。') from None
+        matched = _const_eq(computed, expected_hash)
+        done_at = time.monotonic()
+        with self.lock:
+            attempts = [t for t in self.attempts.get(bucket, []) if done_at - t < 300]
+            if len(attempts) >= 5:
+                self.attempts[bucket] = attempts
+                self.attempts.move_to_end(bucket)
+                raise RateLimitError('尝试次数过多，请 5 分钟后重试。')
+            if not matched or self.session_store.credential_binding() != binding:
+                attempts.append(done_at)
+                self.attempts[bucket] = attempts
+                self.attempts.move_to_end(bucket)
+                if len(self.attempts) > 1024:
+                    self.attempts.popitem(last=False)
                 return None
-            self.attempts.pop(address, None)
+            self.attempts.pop(bucket, None)
             return self.session_store.create()
 
     def auth(self, cookie):
@@ -280,14 +447,32 @@ class Application:
     def save_config(self, config):
         atomic_json(self.config_path, config)
         self.config = config
+        self._config_stat = self._read_config_stat()
 
     def domain(self, origin, manual=False):
-        if isinstance(origin, str) and '://' not in origin:
-            origin = 'https://' + panel_domain.normalize(origin)
-        origin = valid_origin(origin)
-        if urlsplit(origin).scheme != 'https':
+        if not isinstance(origin, str):
+            raise ValueError('请输入域名访问地址。')
+        raw = origin.strip()
+        if '://' not in raw:
+            if raw.endswith('.'):
+                raise ValueError('请输入有效的 HTTPS 域名（不能以点号结尾）。')
+            origin = 'https://' + panel_domain.normalize(raw)
+        else:
+            origin = valid_origin(raw)
+        parsed = urlsplit(origin)
+        if parsed.scheme != 'https':
             raise ValueError('域名反代地址请使用 HTTPS。')
+        if parsed.netloc.startswith('['):
+            raise ValueError('面板域名不能使用 IP 地址，请填写完整域名。')
+        _validate_domain_hostname(parsed.hostname or '')
+        host_norm = (parsed.hostname or '').rstrip('.').lower()
+        vault_dir, _ = self.manager.paths()
+        vault_domain = read_vars(vault_dir / 'vaultwarden.env').get('DOMAIN', '')
+        vault_host = (urlsplit(vault_domain).hostname or '').rstrip('.').lower() if vault_domain else ''
+        if vault_host and host_norm == vault_host:
+            raise ValueError('此域名已用于密码库，请为面板使用另一个域名。')
         with self.lock:
+            self.reload_config_if_changed()
             origins = list(self.config.get('origins', []))
             if origin not in origins:
                 if len(origins) >= 10:
@@ -305,6 +490,7 @@ class Application:
         target = valid_origin(origin)
         current = valid_origin(current_origin) if current_origin else ''
         with self.lock:
+            self.reload_config_if_changed()
             origins = list(self.config.get('origins', []))
             canonical_map = []
             for item in origins:
@@ -367,31 +553,68 @@ class Handler(BaseHTTPRequestHandler):
             self.app.operation_lock.release()
 
     def client_ip(self):
-        peer = self.client_address[0]
-        trusted = {'127.0.0.1', '::1'}
-        route = self.app.config.get('panel_route', {})
-        for key in ('source_ip', 'gateway'):
-            value = route.get(key)
-            if isinstance(value, str) and value:
-                trusted.add(value)
-        if peer in trusted:
-            forwarded = self.headers.get('X-Forwarded-For', '')
-            if forwarded:
-                parts = [item.strip() for item in forwarded.split(',') if item.strip()]
+        if hasattr(self.app, 'reload_config_if_changed'):
+            self.app.reload_config_if_changed()
+        peer_raw = self.client_address[0]
+        try:
+            peer_ip = ipaddress.ip_address(peer_raw)
+            if peer_ip.version == 6 and peer_ip.ipv4_mapped:
+                peer_ip = peer_ip.ipv4_mapped
+        except ValueError:
+            return peer_raw
+        cfg = self.app.config
+        trusted_nets = []
+        route = cfg.get('panel_route') or {}
+        if isinstance(route, dict):
+            for key in ('source_ip', 'gateway'):
+                value = route.get(key)
+                if isinstance(value, str) and value.strip():
+                    try:
+                        addr = ipaddress.ip_address(value.strip())
+                        if addr.version == 6 and addr.ipv4_mapped:
+                            addr = addr.ipv4_mapped
+                        trusted_nets.append(ipaddress.ip_network(addr))
+                    except ValueError:
+                        pass
+        raw_trusted = cfg.get('trusted_proxies') or []
+        if isinstance(raw_trusted, list):
+            for item in raw_trusted:
+                if isinstance(item, str) and item.strip():
+                    try:
+                        net = ipaddress.ip_network(item.strip(), strict=False)
+                        trusted_nets.append(net)
+                    except ValueError:
+                        pass
+        if cfg.get('trust_loopback_proxy') is True:
+            trusted_nets.append(ipaddress.ip_network('127.0.0.1/32'))
+            trusted_nets.append(ipaddress.ip_network('::1/128'))
+
+        def is_trusted(addr):
+            return any(addr.version == net.version and addr in net for net in trusted_nets)
+
+        if is_trusted(peer_ip):
+            if hasattr(self.headers, 'get_all'):
+                xff_headers = self.headers.get_all('X-Forwarded-For') or []
+            else:
+                single = self.headers.get('X-Forwarded-For', '')
+                if isinstance(single, str) and single:
+                    xff_headers = [single]
+                elif isinstance(single, (list, tuple)):
+                    xff_headers = [item for item in single if isinstance(item, str) and item]
+                else:
+                    xff_headers = []
+            if xff_headers:
+                parts = [item.strip() for header in xff_headers for item in header.split(',') if item.strip()]
                 for candidate in reversed(parts):
                     try:
-                        ip = str(ipaddress.ip_address(candidate))
-                        if ip not in trusted:
-                            return ip
+                        addr = ipaddress.ip_address(candidate)
+                        if addr.version == 6 and addr.ipv4_mapped:
+                            addr = addr.ipv4_mapped
                     except ValueError:
                         break
-            real_ip = self.headers.get('X-Real-IP', '').strip()
-            if real_ip:
-                try:
-                    return str(ipaddress.ip_address(real_ip))
-                except ValueError:
-                    pass
-        return peer
+                    if not is_trusted(addr):
+                        return str(addr)
+        return str(peer_ip)
 
     @property
     def app(self):
@@ -418,12 +641,9 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def cookie(self, value, age=TTL):
-        origin = self.headers.get('Origin', '')
-        host_norm = normalize_host(self.headers.get('Host', ''), 'https')
-        # The browser origin is checked before use; forwarded headers are not trusted.
-        secure = origin.lower().startswith('https://') or any(
-            urlsplit(item).scheme == 'https' and normalize_host(urlsplit(item).netloc, 'https') == host_norm
-            for item in self.app.config.get('origins', []))
+        origin = self.headers.get('Origin', '').strip()
+        # Set Secure strictly from the current request's validated Origin protocol.
+        secure = origin.lower().startswith('https://')
         return 'vw_session=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%s%s' % (value, age, '; Secure' if secure else '')
 
     def do_HEAD(self):
@@ -439,7 +659,9 @@ class Handler(BaseHTTPRequestHandler):
                 challenge = json.loads((self.app.state_dir / 'panel-repair-probe.json').read_text())
             except (OSError, ValueError):
                 pass
-        if challenge and self.headers.get('Host') == challenge[0] and path == '/_vw-panel-check/' + challenge[1]:
+        if (isinstance(challenge, (list, tuple)) and len(challenge) == 3
+                and normalize_host(self.headers.get('Host', ''), 'https') == normalize_host(challenge[0], 'https')
+                and path == '/_vw-panel-check/' + challenge[1]):
             return self.reply(200, challenge[2].encode(), 'text/plain; charset=utf-8')
         assets = {'/': ('index.html', 'text/html; charset=utf-8'), '/app.js': ('app.js', 'text/javascript; charset=utf-8'), '/style.css': ('style.css', 'text/css; charset=utf-8')}
         if path in assets:
@@ -463,9 +685,12 @@ class Handler(BaseHTTPRequestHandler):
             environment['log_sources']=log_sources(environment,read_vars(self.app.manager.memory),(self.app.manager.paths()[0]/'docker-compose.yml').exists())
             return self.reply(200, environment)
         if path == '/api/settings':
-            route = self.app.config.get('panel_route', {})
-            return self.reply(200, {'port': self.app.config['port'], 'origins': self.app.config.get('origins', []),
-                                    'preferred_origin': self.app.config.get('preferred_origin'),
+            self.app.reload_config_if_changed()
+            with self.app.lock:
+                cfg = dict(self.app.config)
+            route = cfg.get('panel_route') or {}
+            return self.reply(200, {'port': cfg['port'], 'origins': cfg.get('origins', []),
+                                    'preferred_origin': cfg.get('preferred_origin'),
                                     'panel_route': {k: route[k] for k in ('origin', 'proxy', 'protected') if k in route}})
         if path == '/api/domain/proxies':
             environment = detect_environment()
@@ -553,11 +778,19 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get('Origin', '')
         try:
             canonical_origin = valid_origin(origin)
-            origin_scheme = urlsplit(canonical_origin).scheme
-            origin_netloc = urlsplit(canonical_origin).netloc
+            origin_parts = urlsplit(canonical_origin)
+            origin_scheme = origin_parts.scheme
+            origin_netloc = origin_parts.netloc
         except (ValueError, TypeError):
             return self.reply(403, {'error': '请求来源不匹配。请使用面板 IP 地址或已配置的域名。'})
-        if not self.app.allowed_origin(canonical_origin) or origin_netloc != normalize_host(self.headers.get('Host', ''), origin_scheme):
+        host_norm = normalize_host(self.headers.get('Host', ''), origin_scheme)
+        host_matches = origin_netloc == host_norm
+        if (not host_matches and origin_scheme == 'https'
+                and origin_parts.port not in (None, 443)
+                and canonical_origin in self.app._configured_origins()
+                and host_norm == origin_parts.hostname):
+            host_matches = True
+        if not self.app.allowed_origin(canonical_origin) or not host_matches:
             return self.reply(403, {'error': '请求来源不匹配。请使用面板 IP 地址或已配置的域名。'})
         if urlsplit(self.path).path=='/api/backup/upload':
             try:
@@ -565,10 +798,12 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError,OSError) as error:
                 return self.reply(500,{'error':str(error) if isinstance(error,ValueError) else '登录状态校验失败，请检查面板状态目录权限。'})
             if not auth:return self.reply(401,{'error':'请先登录。'})
-            if not hmac.compare_digest(self.headers.get('X-CSRF-Token',''),auth[1]):
+            if not _const_eq(self.headers.get('X-CSRF-Token',''),auth[1]):
                 return self.reply(403,{'error':'请求校验失败。'})
             temporary=None
             fd=None
+            reserved=0
+            upload_counted=False
             try:
                 try:
                     size=int(self.headers.get('Content-Length','0'))
@@ -578,42 +813,62 @@ class Handler(BaseHTTPRequestHandler):
                 name=parse_qs(urlsplit(self.path).query).get('name',[''])[0]
                 if (not name or '\\' in name or '/' in name or Path(name).name!=name
                         or name in ('.','..') or len(name.encode('utf-8'))>200
-                        or any(ord(c)<32 for c in name) or not name.lower().endswith(('.zip','.7z'))):
+                        or any(ord(c)<32 or 0x7f<=ord(c)<=0x9f or c in ('\u2028','\u2029') for c in name)
+                        or not name.lower().endswith(('.zip','.7z'))):
                     raise ValueError('请选择有效的 zip 或 7z 备份文件（文件名不含路径且不超过 200 字节）。')
                 with self.try_operation_lock(), self.app.manager.exclusive():
                     if self.app.updates.busy():raise ValueError('面板正在升级，请完成后再上传。')
                     if self.app.terminal.state()['running']:raise ValueError('请先结束高级控制台。')
                     _,backup=self.app.manager.paths()
                     folder=backup/'backups'/'uploaded';folder.mkdir(parents=True,exist_ok=True)
-                    if shutil.disk_usage(folder).free<size+512*1024**2:raise ValueError('剩余空间不足，无法上传备份。')
+                    with self.app.lock:
+                        if self.app.in_flight_uploads >= MAX_CONCURRENT_UPLOADS:
+                            raise ValueError('当前并发上传数量已达上限，请等待完成后重试。')
+                        if shutil.disk_usage(folder).free < size + self.app.in_flight_upload_bytes + 512*1024**2:
+                            raise ValueError('剩余空间不足，无法上传备份。')
+                        self.app.in_flight_upload_bytes += size
+                        self.app.in_flight_uploads += 1
+                        reserved = size
+                        upload_counted = True
                     target=folder/(secrets.token_hex(5)+'-'+name)
                     temporary=target.with_name(target.name+'.uploading')
                     fd=os.open(temporary,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
                 stream=os.fdopen(fd,'wb')
                 fd=None
+                upload_deadline=time.monotonic()+UPLOAD_DEADLINE_SECONDS
                 with stream:
-                    try:
-                        self.connection.settimeout(300)
-                    except OSError:
-                        pass
                     remaining=size
                     while remaining:
+                        left=upload_deadline-time.monotonic()
+                        if left<=0:
+                            raise TimeoutError('upload deadline exceeded')
+                        try:
+                            self.connection.settimeout(min(300,max(1.0,left)))
+                        except OSError:
+                            pass
                         chunk=self.rfile.read(min(1024*1024,remaining))
                         if not chunk:raise ValueError('文件上传不完整。')
                         stream.write(chunk);remaining-=len(chunk)
                 with self.try_operation_lock(timeout=2), self.app.manager.exclusive():
                     if self.app.updates.busy():raise ValueError('面板正在升级，请完成后再上传。')
                     if self.app.terminal.state()['running']:raise ValueError('请先结束高级控制台。')
+                    expected_folder=self.app.manager.paths()[1]/'backups'/'uploaded'
+                    if expected_folder!=folder or not folder.exists() or folder.is_symlink():
+                        raise ValueError('备份目录在上传期间已变化，已取消保存，请重新上传。')
                     os.replace(temporary,target)
                     temporary=None
                 return self.reply(200,{'ok':True,'file':'uploaded/'+target.name})
             except ValueError as error:
                 return self.reply(409,{'error':str(error)})
-            except TimeoutError:
+            except (TimeoutError, socket.timeout):
                 return self.reply(409,{'error':'文件上传超时，请重试。'})
             except OSError:
                 return self.reply(500,{'error':'保存上传文件失败，请检查磁盘空间与目录权限。'})
             finally:
+                if upload_counted:
+                    with self.app.lock:
+                        self.app.in_flight_upload_bytes=max(0,self.app.in_flight_upload_bytes-reserved)
+                        self.app.in_flight_uploads=max(0,self.app.in_flight_uploads-1)
                 if fd is not None:
                     try:os.close(fd)
                     except OSError:pass
@@ -628,7 +883,7 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise ValueError()
-        except (ValueError, TimeoutError):
+        except (ValueError, TimeoutError, socket.timeout):
             return self.reply(400, {'error': '请求格式错误。'})
         path = urlsplit(self.path).path
         if path == '/api/login':
@@ -650,7 +905,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(500, {'error': str(error) if isinstance(error, ValueError) else '登录状态校验失败，请检查面板状态目录权限。'})
         if not auth:
             return self.reply(401, {'error': '请先登录。'})
-        if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), auth[1]):
+        if not _const_eq(self.headers.get('X-CSRF-Token', ''), auth[1]):
             return self.reply(403, {'error': '请求校验失败，请刷新页面。'})
         if path.startswith('/api/terminal/') and not SCRIPT.is_file():
             return self.reply(404, {'error': '接口不存在。'})
@@ -751,11 +1006,11 @@ def main():
     config_path = args.state_dir / 'panel.json'
     credentials = args.state_dir / 'credentials.json'
     if args.command in ('configure', 'reset-password'):
-        if args.command == 'configure' and not config_path.exists():
+        need_config = args.command == 'configure' and not config_path.exists()
+        if need_config:
             if not 1 <= args.port <= 65535:
                 raise SystemExit('端口不合法。')
             ipaddress.ip_address(args.host)
-            atomic_json(config_path, {'port': args.port, 'host': args.host, 'origins': []})
         if args.command == 'reset-password' or not credentials.exists():
             password = getpass.getpass('设置管理员密码（至少 12 个字符，回车随机生成）: ')
             generated = not password
@@ -764,13 +1019,19 @@ def main():
             elif len(password) < 12 or password != getpass.getpass('再次输入密码: '):
                 raise SystemExit('密码太短或两次输入不一致。')
             salt = secrets.token_hex(16)
-            atomic_json(credentials, {'salt': salt, 'hash': digest(password, salt)})
+            hashed = digest(password, salt)
+            if need_config:
+                atomic_json(config_path, {'port': args.port, 'host': args.host, 'origins': []})
+                need_config = False
+            atomic_json(credentials, {'salt': salt, 'hash': hashed})
             if args.bootstrap_secret_file:
                 from manager import write_private
                 write_private(args.bootstrap_secret_file, password)
             elif generated or args.command == 'reset-password':
                 print('管理员密码：' + password)
             print('密码已保存。')
+        elif need_config:
+            atomic_json(config_path, {'port': args.port, 'host': args.host, 'origins': []})
         return
     if not config_path.exists() or not credentials.exists():
         raise SystemExit('请先运行安装器完成初始化。')
@@ -825,12 +1086,18 @@ def main():
             raise SystemExit(str(sync_error or fw_error))
         try:
             config = dict(app.config)
-            config.pop('panel_route', None)
-            app.save_config(config)
+            if sync_error is not None:
+                # nftables table was cleared, but host firewall update failed; preserve route record accurately.
+                if previous_route:
+                    config['panel_route'] = dict(previous_route, protected=False)
+                app.save_config(config)
+            else:
+                config.pop('panel_route', None)
+                app.save_config(config)
         except OSError as error:
             raise SystemExit(str(error))
         if sync_error is not None:
-            print('已解除 nftables 直连端口限制，但本机防火墙放行规则更新失败。')
+            print('已解除 nftables 直连端口限制，但本机防火墙放行规则更新失败；已保留反代记录并解除面板内直连拦截。请修复防火墙或手动放行 TCP %s 后重新执行 sudo vwp public。' % app.config['port'])
             raise SystemExit(str(sync_error))
         if opened:
             print('已在本机防火墙放行 TCP %s。' % app.config['port'])
@@ -869,12 +1136,14 @@ def main():
         raise SystemExit('面板已在运行。')
     route = app.config.get('panel_route', {})
     if route.get('protected'):
-        panel_domain.firewall(route['port'], route['gateway'], route['interface'])
-    httpd = ThreadingHTTPServer((app.config['host'], app.config['port']), Handler)
+        panel_domain.firewall(route['port'], route['gateway'], route['interface'], source_ip=route.get('source_ip'))
+    httpd = create_http_server(app.config['host'], app.config['port'], Handler)
     httpd.daemon_threads = True
     httpd.app = app
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=httpd.shutdown, daemon=True).start())
-    print('VW Panel listening on %s:%s' % httpd.server_address, flush=True)
+    bind_host, bind_port = httpd.server_address[0], httpd.server_address[1]
+    bind_label = f'[{bind_host}]:{bind_port}' if ':' in bind_host else f'{bind_host}:{bind_port}'
+    print('VW Panel listening on %s' % bind_label, flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -887,6 +1156,9 @@ def main():
             pass
         app.terminal.stop()
         httpd.server_close()
+        worker = getattr(app.manager, 'task_worker', None)
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=25)
         lock.close()
 
 

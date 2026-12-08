@@ -3,15 +3,19 @@ from compose_yaml import compose_yaml
 import base64
 import configparser
 import contextlib
+import errno
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import secrets
 import selectors
+import shlex
 import shutil
+import socket
 import stat
 import subprocess
 _REAL_SUBPROCESS_RUN = subprocess.run
@@ -20,6 +24,7 @@ import threading
 import time
 import sqlite3
 import tarfile
+import unicodedata
 from urllib.parse import urlsplit
 
 
@@ -34,10 +39,184 @@ def format_env_value(value):
     return "'" + value + "'"
 
 
+def split_env_lines(raw):
+    """Split dotenv content strictly on LF (stripping optional trailing CR), ignoring Unicode separators."""
+    if not raw:
+        return []
+    lines = raw.split('\n')
+    if lines and lines[-1] == '':
+        lines.pop()
+    return [line[:-1] if line.endswith('\r') else line for line in lines]
+
+
+def _has_forbidden_char(value):
+    for ch in value:
+        code = ord(ch)
+        if code < 32 or 0x7f <= code <= 0x9f or ch in ('\u2028', '\u2029'):
+            return True
+        if unicodedata.category(ch) in ('Cc', 'Zl', 'Zp'):
+            return True
+    return False
+
+
+def _render_managed_caddy_block(netloc):
+    return (
+        f'# BEGIN VW_MANAGED {netloc}\n'
+        f'{netloc} {{\n'
+        f'  reverse_proxy vaultwarden:80 {{\n'
+        f'    header_up X-Real-IP {{remote_host}}\n'
+        f'  }}\n'
+        f'}}\n'
+        f'# END VW_MANAGED {netloc}'
+    )
+
+
+def _count_caddy_top_blocks(lines):
+    depth = 0
+    blocks = 0
+    for ln in lines:
+        stripped = ln.lstrip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        in_quote = None
+        escaped = False
+        for ch in stripped:
+            if escaped:
+                escaped = False
+                continue
+            if ch == '\\' and in_quote:
+                escaped = True
+                continue
+            if in_quote:
+                if ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in ('"', '`'):
+                in_quote = ch
+            elif ch == '#':
+                break
+            elif ch == '{':
+                if depth == 0:
+                    blocks += 1
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth < 0:
+                    return -1
+    return blocks if depth == 0 else -1
+
+
+def _update_caddyfile_domain(original_caddy, old_host, new_host):
+    old_host = (old_host or '').strip()
+    if not old_host:
+        raise ValueError('无法识别原密码库域名，已保留原 Caddyfile。')
+    esc_old = re.escape(old_host)
+    begin_re = re.compile(r'(?m)^# BEGIN VW_MANAGED ' + esc_old + r'[ \t]*\r?$')
+    end_re = re.compile(r'(?m)^# END VW_MANAGED ' + esc_old + r'[ \t]*\r?$')
+    begin_matches = list(begin_re.finditer(original_caddy))
+    end_matches = list(end_re.finditer(original_caddy))
+    if begin_matches or end_matches:
+        if len(begin_matches) != 1 or len(end_matches) != 1:
+            raise ValueError('Caddyfile 中受管标记重复或不完整，已保留原文件。')
+        bm, em = begin_matches[0], end_matches[0]
+        if em.start() <= bm.end():
+            raise ValueError('Caddyfile 中受管标记顺序异常，已保留原文件。')
+        inner = original_caddy[bm.end():em.start()]
+        eol = '\r\n' if bm.group(0).endswith('\r') else '\n'
+        if inner.startswith('\n'):
+            inner = inner[1:]
+        has_trailing_nl = inner.endswith('\n')
+        body_lines = split_env_lines(inner)
+        header_re = re.compile(r'^([ \t]*)' + esc_old + r'([ \t]*\{[ \t]*(?:#.*)?)$')
+        header_hits = [i for i, ln in enumerate(body_lines) if header_re.match(ln)]
+        if len(header_hits) != 1:
+            raise ValueError('受管 Caddy 块内未识别到唯一站点头，已保留原文件。')
+        hi = header_hits[0]
+        body_lines[hi] = header_re.sub(lambda m: m.group(1) + new_host + m.group(2), body_lines[hi])
+        # Upgrade bare generated reverse_proxy vaultwarden:80 line to preserve real client IP.
+        bare_rp_re = re.compile(r'^([ \t]*)reverse_proxy[ \t]+vaultwarden:80[ \t]*$')
+        upgraded = []
+        for ln in body_lines:
+            match = bare_rp_re.match(ln)
+            if match:
+                indent = match.group(1)
+                upgraded.append(f'{indent}reverse_proxy vaultwarden:80 {{')
+                upgraded.append(f'{indent}  header_up X-Real-IP {{remote_host}}')
+                upgraded.append(f'{indent}}}')
+            else:
+                upgraded.append(ln)
+        end_suffix = '\r' if em.group(0).endswith('\r') else ''
+        block = (
+            f'# BEGIN VW_MANAGED {new_host}{eol}'
+            + eol.join(upgraded)
+            + (eol if has_trailing_nl or upgraded else '')
+            + f'# END VW_MANAGED {new_host}{end_suffix}'
+        )
+        return original_caddy[:bm.start()] + block + original_caddy[em.end():]
+    lines = split_env_lines(original_caddy)
+    active_lines = [ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith('#')]
+    if any(re.match(r'^import(?:\s|$)', ln) for ln in active_lines):
+        raise ValueError('检测到 Caddyfile 包含 import 指令，已保留原文件。')
+    non_comment_text = '\n'.join(re.sub(r'#.*$', '', ln) for ln in active_lines)
+    header_re = re.compile(r'^([ \t]*)' + esc_old + r'([ \t]*\{[ \t]*(?:#.*)?)$')
+    header_hits = [i for i, ln in enumerate(lines) if header_re.match(ln)]
+    if (len(re.findall(r'\breverse_proxy\b', non_comment_text)) == 1
+            and _count_caddy_top_blocks(lines) == 1
+            and len(header_hits) == 1):
+        hi = header_hits[0]
+        lines[hi] = header_re.sub(lambda m: m.group(1) + new_host + m.group(2), lines[hi])
+        trailing = '\n' if original_caddy.endswith('\n') else ''
+        return '\n'.join(lines) + trailing
+    raise ValueError('未识别到独立或带管理标记的站点配置，已保留原文件。')
+
+
+_RCLONE_SECRET_KEYS = frozenset({
+    'secret_access_key', 'pass', 'password', 'token', 'client_secret',
+    'key', 'api_key', 'sas_url', 'account_key',
+})
+
+_SAFE_BACKUP_SUFFIX_RE = re.compile(
+    r'^(?:[A-Za-z0-9_. -]|%(?:%|[-_0]?[YymdjHIMSsFNzZUVWGguwCaAbBhpP])){1,100}$'
+)
+
+
+def _extract_docker_run_name(args):
+    if not isinstance(args, (list, tuple)) or len(args) < 3 or args[0] != 'docker' or args[1] != 'run':
+        return None
+    i = 2
+    while i < len(args):
+        arg = args[i]
+        if not isinstance(arg, str):
+            i += 1
+            continue
+        if arg == '--':
+            break
+        if arg == '--name' and i + 1 < len(args):
+            return args[i + 1] if isinstance(args[i + 1], str) else None
+        if arg.startswith('--name='):
+            return arg.split('=', 1)[1]
+        i += 1
+    return None
+
+
+def _cleanup_timed_out_container(args, container_name=None):
+    target = container_name or _extract_docker_run_name(args)
+    if target and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', target):
+        try:
+            subprocess.run(
+                ['docker', 'rm', '-f', target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 def read_vars(path):
     values = {}
     if path.is_file():
-        for line in path.read_text().splitlines():
+        for line in split_env_lines(path.read_text()):
             if '=' not in line or line.lstrip().startswith('#'):
                 continue
             key, value = line.split('=', 1)
@@ -113,17 +292,18 @@ def write_in_place_private(path, text):
 
 def update_vars(path, updates):
     # Preserve comments and every unknown setting, including upstream secrets.
-    old = path.read_text().splitlines() if path.exists() else []
+    original = path.read_text() if path.exists() else None
+    old = split_env_lines(original) if original is not None else []
     result = [line for line in old if line.split('=', 1)[0] not in updates]
     for key, value in updates.items():
         result.append(key + '=' + format_env_value(value))
-    if path.exists():
-        write_private(path.with_name(path.name + '.panel-backup'), path.read_text())
+    if original is not None:
+        write_private(path.with_name(path.name + '.panel-backup'), original)
     write_private(path, '\n'.join(result) + '\n')
 
 
 def text(value, label, maximum=512):
-    if not isinstance(value, str) or len(value) > maximum or any(ord(c) < 32 for c in value):
+    if not isinstance(value, str) or len(value) > maximum or _has_forbidden_char(value):
         raise ValueError(label + '格式不正确。')
     return value.strip()
 
@@ -168,6 +348,62 @@ class Manager(ManagedProxyMixin, OperationsMixin):
             for stale_dir in self.state.glob('remote-wizard-*'):
                 if stale_dir.is_dir() and not stale_dir.is_symlink():
                     shutil.rmtree(stale_dir, ignore_errors=True)
+        try:
+            _, backup = self.paths()
+            uploaded = backup / 'backups' / 'uploaded'
+            if uploaded.is_dir() and not uploaded.is_symlink():
+                for stale_upload in uploaded.glob('*.uploading'):
+                    try:
+                        if stale_upload.is_file() and not stale_upload.is_symlink():
+                            stale_upload.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    @staticmethod
+    def _escape_memory_value(value):
+        return str(value).replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$').replace('`', '\\`')
+
+    def _write_memory(self, memory):
+        # Script memory uses double quoted literals; escape shell metacharacters.
+        write_private(self.memory, '\n'.join('%s="%s"' % (k, self._escape_memory_value(v)) for k, v in memory.items()) + '\n')
+
+    def _active_managed_proxy(self, memory=None):
+        memory = memory if memory is not None else read_vars(self.memory)
+        kind = memory.get('PANEL_PROXY_KIND')
+        if kind not in ('npm', 'nginx'):
+            return None
+        if memory.get('PANEL_PROXY_DETACHED') == 'true':
+            return None
+        if memory.get('PROXY_MODE') not in ('', 'docker_ext') or memory.get('PANEL_PROXY_TARGET'):
+            return None
+        recorded_dir = memory.get('PANEL_PROXY_DIR', '')
+        if recorded_dir and Path(recorded_dir) != self.root() / kind:
+            return None
+        return kind
+
+    def public_proxy(self):
+        try:
+            return super().public_proxy()
+        except (OSError, ValueError):
+            return {}
+
+    def _check_host_ext_port(self, port):
+        panel_file = self.state / 'panel.json'
+        if panel_file.is_file():
+            try:
+                panel_cfg = json.loads(panel_file.read_text())
+            except (OSError, ValueError):
+                panel_cfg = {}
+            if isinstance(panel_cfg, dict) and panel_cfg.get('port') == port:
+                raise ValueError('密码库端口不能与管理面板端口（%s）相同。' % port)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(('127.0.0.1', port))
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                raise ValueError('本机端口 127.0.0.1:%s 已被占用，请更换密码库端口。' % port) from None
 
     @contextlib.contextmanager
     def exclusive(self):
@@ -185,16 +421,24 @@ class Manager(ManagedProxyMixin, OperationsMixin):
         if not (folder / 'docker-compose.yml').exists():
             return None
         paths = [folder / 'docker-compose.yml', folder / ('vaultwarden.env' if scope == 'core' else 'backup.env')]
+        proxy_invalid = False
         if scope == 'core':
             memory = read_vars(self.memory)
             if memory.get('PROXY_MODE') == 'caddy' and memory.get('CADDY_DIR'):
                 paths.append(Path(memory['CADDY_DIR']) / 'Caddyfile')
-            if memory.get('PANEL_PROXY_KIND') in ('npm', 'nginx'):
-                folder = self.proxy_folder(memory)
-                paths.extend(folder / name for name in ('settings.json', 'docker-compose.yml', 'desired.conf', 'credentials.json'))
+            if self._active_managed_proxy(memory):
+                try:
+                    proxy_dir = self.proxy_folder(memory)
+                except (OSError, ValueError):
+                    proxy_dir = None
+                    proxy_invalid = True
+                if proxy_dir is not None:
+                    paths.extend(proxy_dir / name for name in ('settings.json', 'docker-compose.yml', 'desired.conf', 'credentials.json'))
         else:
             paths.append(folder / 'vw-backup-config/rclone/rclone.conf')
         digest = hashlib.sha256()
+        if proxy_invalid:
+            digest.update(b'proxy-invalid\0')
         for file in paths:
             digest.update(str(file).encode());digest.update(b'\0')
             if file.name in ('vaultwarden.env','backup.env'):
@@ -259,7 +503,7 @@ class Manager(ManagedProxyMixin, OperationsMixin):
         from existing_npm import public_route
         return {'external_proxy':public_route(self,memory,core),'application': self.application_state(), 'directory': str(self.root()), 'configured': (app / 'docker-compose.yml').exists(),
                 'backup_configured': (backup / 'docker-compose.yml').exists(),
-                'mode': memory.get('PANEL_PROXY_KIND') or memory.get('PROXY_MODE', 'caddy'), 'proxy': self.public_proxy(), 'port': memory.get('EXT_PORT', '8080'),
+                'mode': self._active_managed_proxy(memory) or memory.get('PROXY_MODE', 'caddy'), 'proxy': self.public_proxy(), 'port': memory.get('EXT_PORT', '8080'),
                 'network': memory.get('DOCKER_NET', 'vaultwarden_net'), 'proxy_target':memory.get('PANEL_PROXY_TARGET',''),
                 'core': {key: core.get(key, '') for key in safe_keys},
                 'admin_set': bool(core.get('ADMIN_TOKEN')), 'smtp_password_set': bool(core.get('SMTP_PASSWORD')),
@@ -290,10 +534,19 @@ class Manager(ManagedProxyMixin, OperationsMixin):
         folder = backup / 'backups'
         if not folder.exists():
             return []
-        files = sorted((p for p in folder.rglob('*') if p.is_file() and not p.is_symlink() and not p.name.endswith('.uploading')),
-                       key=lambda p: p.stat().st_mtime, reverse=True)[:40]
-        return [{'name': str(p.relative_to(folder)), 'size': p.stat().st_size, 'modified': p.stat().st_mtime}
-                for p in files]
+        entries = []
+        for p in folder.rglob('*'):
+            try:
+                if p.is_symlink() or p.name.endswith('.uploading'):
+                    continue
+                st = p.stat()
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                entries.append((st.st_mtime, str(p.relative_to(folder)), st.st_size))
+            except OSError:
+                continue
+        entries.sort(key=lambda item: item[0], reverse=True)
+        return [{'name': name, 'size': size, 'modified': mtime} for mtime, name, size in entries[:40]]
 
     def save(self, section, data):
         with self.exclusive():
@@ -354,7 +607,7 @@ class Manager(ManagedProxyMixin, OperationsMixin):
             for part,(low,high) in zip(cron.split(),bounds):
                 for item in part.split(','):
                     base,sep,step=item.partition('/')
-                    if sep and (not step.isdigit() or not 1<=int(step)<=high+1):raise ValueError('CRON 步长无效。')
+                    if sep and (not step.isdigit() or not 1<=int(step)<=high):raise ValueError('CRON 步长无效。')
                     if base!='*':
                         values=base.split('-')
                         if len(values)>2 or any(not v.isdigit() or not low<=int(v)<=high for v in values):raise ValueError('CRON 数值超出范围。')
@@ -373,7 +626,8 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                 updates['ZIP_TYPE']=data['ZIP_TYPE']
             if 'BACKUP_FILE_SUFFIX' in data:
                 suffix=text(data['BACKUP_FILE_SUFFIX'],'文件名后缀',100)
-                if not re.fullmatch(r'[A-Za-z0-9_.% -]{1,100}',suffix):raise ValueError('文件名后缀不正确，不能包含目录或控制字符。')
+                if not suffix or suffix in ('.','..') or not _SAFE_BACKUP_SUFFIX_RE.fullmatch(suffix):
+                    raise ValueError('文件名后缀不正确，不能包含目录、控制字符或不安全的日期占位符。')
                 updates['BACKUP_FILE_SUFFIX']=suffix
             if 'DISPLAY_NAME' in data:updates['DISPLAY_NAME']=text(data['DISPLAY_NAME'],'备份显示名称',100)
             if enabled and data.get('ZIP_PASSWORD'):
@@ -389,7 +643,7 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                 names = set(re.findall(r'(?m)^\[([^\]]+)\]\s*$', existing))
                 local_name = 'BitwardenBackup'
                 if local_name in names:
-                    section = re.search(r'(?ms)^\[%s\]\s*\n(.*?)(?=^\[|\Z)' % re.escape(local_name), existing)
+                    section = re.search(r'(?ms)^\[%s\][^\n]*(?:\n|\Z)(.*?)(?=^\[|\Z)' % re.escape(local_name), existing)
                     if not re.search(r'(?mi)^\s*type\s*=\s*local\s*$', section.group(1) if section else ''):
                         local_name = 'PanelLocal'
                         index = 0
@@ -422,23 +676,63 @@ class Manager(ManagedProxyMixin, OperationsMixin):
     def save_core(self, data, app):
         current = self.config()
         domain = text(data.get('DOMAIN', ''), '密码库地址')
-        if domain and '://' not in domain:
+        if not domain or any(c.isspace() for c in domain):
+            raise ValueError('请输入完整的 HTTPS 密码库域名，不带路径或空白字符。')
+        if '://' not in domain:
             domain = 'https:' + domain if domain.startswith('//') else 'https://' + domain
         p = urlsplit(domain)
-        if p.scheme != 'https' or not p.hostname or p.path not in ('', '/') or p.query or p.fragment or p.username or p.password:
+        if (p.scheme != 'https' or not p.hostname or p.path not in ('', '/')
+                or p.query or p.fragment or p.username is not None or p.password is not None):
             raise ValueError('请输入完整的 HTTPS 密码库域名，不带路径。')
-        host = p.hostname
-        labels = host.split('.') if host else []
-        if (not host or host.startswith('.') or host.endswith('.') or '..' in host
-                or len(host) > 253
-                or any(not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label) for label in labels)):
+        authority = p.netloc
+        if not authority or '@' in authority or '[' in authority or ']' in authority or any(c.isspace() for c in authority):
             raise ValueError('域名格式不正确。')
+        if ':' in authority:
+            raw_host, raw_port = authority.split(':', 1)
+            if not re.fullmatch(r'[0-9]{1,5}', raw_port) or not 1 <= int(raw_port) <= 65535:
+                raise ValueError('域名端口格式不正确。')
+            domain_port = int(raw_port)
+        else:
+            raw_host = authority
+            domain_port = None
+        if not raw_host or raw_host.startswith('.') or '..' in raw_host:
+            raise ValueError('域名格式不正确。')
+        host = raw_host.rstrip('.').lower()
         try:
-            p.port
+            ipaddress.ip_address(host)
         except ValueError:
-            raise ValueError('域名端口格式不正确。')
+            pass
+        else:
+            raise ValueError('域名格式不正确，不能直接使用 IP 地址。')
+        labels = host.split('.') if host else []
+        if (not host or len(host) > 253 or len(labels) < 2
+                or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels)
+                or not re.fullmatch(r'(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})', labels[-1])):
+            raise ValueError('域名格式不正确，请填写完整域名（例如 vault.example.com）。')
+        canonical_netloc = f'{host}:{domain_port}' if domain_port and domain_port != 443 else host
+        canonical_domain = 'https://' + canonical_netloc
+        panel_file = self.state / 'panel.json'
+        if panel_file.is_file():
+            try:
+                panel_cfg = json.loads(panel_file.read_text())
+            except (OSError, ValueError):
+                panel_cfg = {}
+            if isinstance(panel_cfg, dict):
+                panel_hosts = set()
+                route = panel_cfg.get('panel_route')
+                if isinstance(route, dict) and isinstance(route.get('origin'), str):
+                    rh = (urlsplit(route['origin']).hostname or '').rstrip('.').lower()
+                    if rh:
+                        panel_hosts.add(rh)
+                for item in panel_cfg.get('origins') or []:
+                    if isinstance(item, str):
+                        oh = (urlsplit(item).hostname or '').rstrip('.').lower()
+                        if oh:
+                            panel_hosts.add(oh)
+                if host in panel_hosts:
+                    raise ValueError('此域名已用于管理面板，请为密码库使用另一个域名。')
         password = data.get('ADMIN_TOKEN', '')
-        updates = {'DOMAIN': domain.rstrip('/'), 'SERVER_ADMIN_EMAIL': text(data.get('SERVER_ADMIN_EMAIL', ''), '邮箱')}
+        updates = {'DOMAIN': canonical_domain, 'SERVER_ADMIN_EMAIL': text(data.get('SERVER_ADMIN_EMAIL', ''), '邮箱')}
         for key in ('SIGNUPS_ALLOWED', 'INVITATIONS_ALLOWED', 'SENDS_ALLOWED'):
             if key in data:
                 if not isinstance(data[key],bool):raise ValueError('开关值不正确。')
@@ -451,6 +745,8 @@ class Manager(ManagedProxyMixin, OperationsMixin):
         if password:
             raise ValueError('请通过“设置管理口令”单独提交密码。')
         memory = read_vars(self.memory)
+        caddy_rollback = None
+        host_ext_rollback = None
         if not current['configured']:
             directory = text(data.get('directory', '/opt/vaultwarden'), '安装目录')
             if not re.fullmatch(r'/[A-Za-z0-9_./-]+', directory) or '..' in Path(directory).parts or len(Path(directory).parts) < 3:
@@ -469,13 +765,16 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                 existing_network(network)
             elif mode == 'caddy':
                 ensure_caddy_available()
-            if mode in ('caddy', 'npm', 'nginx') and p.port not in (None, 443):
+            if mode in ('caddy', 'npm', 'nginx') and domain_port not in (None, 443):
                 raise ValueError('自动安装的反代使用 HTTPS 443 端口，请填写不带自定义端口的域名。')
-            proxy_plan = self.prepare_proxy(mode, Path(directory), p.hostname, network, updates['SERVER_ADMIN_EMAIL'], data, existing=memory.get('PANEL_PROXY_KIND')==mode and memory.get('PANEL_PROXY_DIR')==str(Path(directory)/mode)) if mode in ('npm', 'nginx') else None
             port = number(data.get('port', 8080), '密码库端口', 1024, 65535)
+            if mode == 'host_ext':
+                self._check_host_ext_port(port)
+            proxy_plan = self.prepare_proxy(mode, Path(directory), host, network, updates['SERVER_ADMIN_EMAIL'], data, existing=memory.get('PANEL_PROXY_KIND')==mode and memory.get('PANEL_PROXY_DIR')==str(Path(directory)/mode)) if mode in ('npm', 'nginx') else None
             target=data.get('PROXY_TARGET','')
             if not isinstance(target,str) or target and not re.fullmatch(r'(?:[a-f0-9]{12,64}|host:(?:nginx|caddy|traefik|haproxy|apache2|httpd))',target):
                 raise ValueError('所选反代信息无效，请重新检测。')
+            match = None
             if target:
                 from proxy_environment import detect_environment
                 choices=detect_environment().get('proxies',[])
@@ -483,6 +782,11 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                 if not match or mode not in ('host_ext','docker_ext') or (mode=='host_ext' and match.get('source')!='host') or (mode=='docker_ext' and network not in match.get('networks',[])):
                     raise ValueError('所选反代或网络已变化，请重新检测后保存。')
             memory['PANEL_PROXY_TARGET']=target
+            proxy_name = match.get('name', '').strip() if (match and isinstance(match.get('name'), str)) else ''
+            if proxy_name and not _has_forbidden_char(proxy_name):
+                memory['PANEL_PROXY_NAME'] = proxy_name
+            else:
+                memory.pop('PANEL_PROXY_NAME', None)
             memory.update(VW_DIR=directory, PROXY_MODE='docker_ext' if mode in ('npm', 'nginx') else mode, DOCKER_NET=network, EXT_PORT=str(port),
                           SKIP_CADDY='false' if mode == 'caddy' else 'true')
             service = {'image': 'vaultwarden/server:latest', 'container_name': 'vaultwarden',
@@ -503,40 +807,89 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                     'volumes': ['./Caddyfile:/etc/caddy/Caddyfile:ro', './data:/data', './config:/config']}},
                     'networks': {network: {'external': True}}}
                 write_private(caddy / 'docker-compose.yml', compose_yaml(proxy))
-                write_private(caddy / 'Caddyfile', '# BEGIN VW_MANAGED %s\n%s {\n reverse_proxy vaultwarden:80\n}\n# END VW_MANAGED %s\n' % (p.netloc, p.netloc, p.netloc))
+                write_private(caddy / 'Caddyfile', _render_managed_caddy_block(canonical_netloc) + '\n')
                 memory.update(CADDY_DIR=str(caddy), CADDY_EXISTS='false')
+                memory.pop('EXISTING_CADDY_ID', None)
             if proxy_plan:
                 self.write_proxy_plan(proxy_plan)
                 memory.update(PANEL_PROXY_KIND=mode, PANEL_PROXY_DIR=str(proxy_plan[0]))
+                memory.pop('PANEL_PROXY_DETACHED', None)
             else:
-                memory.pop('PANEL_PROXY_KIND', None);memory.pop('PANEL_PROXY_DIR', None)
-            # Script memory uses double quoted literals; only validated topology values enter it.
-            write_private(self.memory, '\n'.join('%s="%s"' % (k, v) for k, v in memory.items()) + '\n')
+                old_kind = memory.get('PANEL_PROXY_KIND')
+                old_dir = memory.get('PANEL_PROXY_DIR')
+                keep_managed = False
+                if old_kind in ('npm', 'nginx') and old_dir:
+                    try:
+                        old_path = Path(old_dir)
+                        if not old_path.is_symlink() and (old_path / 'managed.json').is_file():
+                            keep_managed = True
+                    except OSError:
+                        pass
+                if keep_managed:
+                    memory['PANEL_PROXY_DETACHED'] = 'true'
+                else:
+                    memory.pop('PANEL_PROXY_KIND', None)
+                    memory.pop('PANEL_PROXY_DIR', None)
+                    memory.pop('PANEL_PROXY_DETACHED', None)
+            self._write_memory(memory)
             updates.update(TZ='Asia/Shanghai', WEB_VAULT_ENABLED='true', ENABLE_DB_WAL='true')
         elif current['mode'] == 'caddy':
-            if p.port not in (None, 443):
+            if domain_port not in (None, 443):
                 raise ValueError('自动安装的反代使用 HTTPS 443 端口。')
-            if current['core'].get('DOMAIN') != domain.rstrip('/'):
+            old_domain = current['core'].get('DOMAIN', '')
+            old_host = urlsplit(old_domain).netloc
+            if old_domain != canonical_domain and old_host != canonical_netloc:
                 caddy_file=Path(memory.get('CADDY_DIR','/nonexistent'))/'Caddyfile'
                 if not caddy_file.exists():raise ValueError('没有找到已管理的 Caddy 配置文件。')
                 original_caddy=caddy_file.read_text()
-                content=original_caddy
-                old_host=urlsplit(current['core'].get('DOMAIN','')).netloc
-                begin='# BEGIN VW_MANAGED '+old_host
-                end='# END VW_MANAGED '+old_host
-                if begin in content and end in content:
-                    replacement='# BEGIN VW_MANAGED '+p.netloc+'\n'+p.netloc+' {\n reverse_proxy vaultwarden:80\n}\n# END VW_MANAGED '+p.netloc
-                    content=content[:content.index(begin)]+replacement+content[content.index(end)+len(end):]
-                elif content.count('reverse_proxy')==1 and content.count('{')==1 and old_host in content:
-                    content=content.replace(old_host,p.netloc,1)
-                else:raise ValueError('未识别到独立或带管理标记的站点配置，已保留原文件。')
-                write_private(caddy_file.with_name('Caddyfile.panel-backup'),original_caddy)
-                write_in_place_private(caddy_file,content)
+                content = _update_caddyfile_domain(original_caddy, old_host, canonical_netloc)
+                caddy_rollback = (caddy_file, original_caddy, content)
+        elif current['mode'] == 'host_ext' and 'port' in data and data.get('port') not in (None, ''):
+            new_port = number(data.get('port'), '密码库端口', 1024, 65535)
+            old_port = str(memory.get('EXT_PORT', '8080'))
+            if str(new_port) != old_port:
+                self._check_host_ext_port(new_port)
+                compose_path = app / 'docker-compose.yml'
+                if not compose_path.is_file():
+                    raise ValueError('未找到密码库 docker-compose.yml 文件。')
+                original_compose = compose_path.read_text()
+                port_pattern = re.compile(r'([\'"]?127\.0\.0\.1:)' + re.escape(old_port) + r'(:80[\'"]?)')
+                if not port_pattern.search(original_compose):
+                    raise ValueError('未在 docker-compose.yml 中找到原端口映射 127.0.0.1:%s:80，已保留原文件。' % old_port)
+                updated_compose = port_pattern.sub(r'\g<1>' + str(new_port) + r'\g<2>', original_compose, count=1)
+                original_memory = self.memory.read_text() if self.memory.is_file() else None
+                updated_memory = dict(memory, EXT_PORT=str(new_port))
+                host_ext_rollback = (compose_path, original_compose, updated_compose, original_memory, updated_memory)
         if current['configured'] and current['mode'] in ('npm', 'nginx'):
-            if p.port not in (None, 443):raise ValueError('自动安装的反代使用 HTTPS 443 端口。')
-            plan = self.prepare_proxy(current['mode'], self.root(), p.hostname, current['network'], updates['SERVER_ADMIN_EMAIL'], data, existing=True)
+            if domain_port not in (None, 443):raise ValueError('自动安装的反代使用 HTTPS 443 端口。')
+            plan = self.prepare_proxy(current['mode'], self.root(), host, current['network'], updates['SERVER_ADMIN_EMAIL'], data, existing=True)
             self.write_proxy_plan(plan)
-        update_vars(app / 'vaultwarden.env', updates)
+        env_path = app / 'vaultwarden.env'
+        env_original = env_path.read_text() if env_path.is_file() else None
+        update_vars(env_path, updates)
+        try:
+            if caddy_rollback is not None:
+                caddy_file, original_caddy, content = caddy_rollback
+                write_private(caddy_file.with_name('Caddyfile.panel-backup'), original_caddy)
+                write_in_place_private(caddy_file, content)
+            if host_ext_rollback is not None:
+                compose_path, original_compose, updated_compose, original_memory, updated_memory = host_ext_rollback
+                write_private(compose_path.with_name('docker-compose.yml.panel-backup'), original_compose)
+                write_private(compose_path, updated_compose)
+                self._write_memory(updated_memory)
+        except Exception:
+            try:
+                if env_original is not None:
+                    write_private(env_path, env_original)
+                if caddy_rollback is not None:
+                    write_in_place_private(caddy_rollback[0], caddy_rollback[1])
+                if host_ext_rollback is not None:
+                    write_private(host_ext_rollback[0], host_ext_rollback[1])
+                    if host_ext_rollback[3] is not None:
+                        write_private(self.memory, host_ext_rollback[3])
+            except OSError:
+                pass
+            raise
         return {'ok': True, 'message': '密码库配置已保存。首次部署请设置管理口令，再点击“部署 / 应用配置”。'}
 
     def task(self):
@@ -563,33 +916,35 @@ class Manager(ManagedProxyMixin, OperationsMixin):
             raise ValueError('未知操作。')
         if action in ('stop', 'upgrade', 'backup-stop', 'install-docker') and data.get('confirmed') is not True:
             raise ValueError('请确认此操作。')
-        if action in ('panel-domain', 'panel-domain-repair'):
-            password = data
-        elif action in EXTRA_TASKS:
-            password=self.prepare_extended(action,data)
-        elif action == 'admin-token':
-            password = secret_text(data.get('password', ''), '管理口令')
-            if len(password) < 12:
-                raise ValueError('管理口令至少 12 个字符。')
-            if len(password.encode('utf-8')) > 127:
-                raise ValueError('管理口令 UTF-8 长度不能超过 127 字节。')
-        elif action == 'remote-save':
-            url = text(data.get('url', ''), 'WebDAV 地址')
-            parsed = urlsplit(url)
-            if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.fragment or parsed.query:
-                raise ValueError('请输入完整的 HTTPS WebDAV 地址。')
-            directory = text(data.get('directory', '/VaultBackup'), '远程目录')
-            if not directory.startswith('/') or '..' in Path(directory).parts:
-                raise ValueError('请输入 /VaultBackup 这样的远程目录。')
-            password = {'url': url, 'directory': directory,
-                        'user': text(data.get('user', ''), 'WebDAV 用户名'),
-                        'password': secret_text(data['password'], 'WebDAV 密码') if data.get('password') else ''}
-        else:
-            password = None
-        # Acquire the cross-process lock before returning, avoiding a start/start race.
+        # Acquire the cross-process lock before reading/preparing mutable state to avoid races.
         guard = self.exclusive()
         guard.__enter__()
         try:
+            if action in ('panel-domain', 'panel-domain-repair'):
+                password = data
+            elif action in EXTRA_TASKS:
+                password=self.prepare_extended(action,data)
+            elif action == 'admin-token':
+                password = secret_text(data.get('password', ''), '管理口令')
+                if len(password) < 12:
+                    raise ValueError('管理口令至少 12 个字符。')
+                if len(password.encode('utf-8')) > 127:
+                    raise ValueError('管理口令 UTF-8 长度不能超过 127 字节。')
+            elif action == 'remote-save':
+                url = text(data.get('url', ''), 'WebDAV 地址')
+                parsed = urlsplit(url)
+                if (parsed.scheme != 'https' or not parsed.hostname
+                        or parsed.username is not None or parsed.password is not None
+                        or parsed.fragment or parsed.query):
+                    raise ValueError('请输入完整的 HTTPS WebDAV 地址。')
+                directory = text(data.get('directory', '/VaultBackup'), '远程目录')
+                if not directory.startswith('/') or '..' in Path(directory).parts:
+                    raise ValueError('请输入 /VaultBackup 这样的远程目录。')
+                password = {'url': url, 'directory': directory,
+                            'user': text(data.get('user', ''), 'WebDAV 用户名'),
+                            'password': secret_text(data['password'], 'WebDAV 密码') if data.get('password') else ''}
+            else:
+                password = None
             with self.mutex:
                 if self.logfile:
                     old_log = self.logfile
@@ -612,27 +967,83 @@ class Manager(ManagedProxyMixin, OperationsMixin):
             raise
         return self.task()
 
-    def _redact(self, raw):
+    def _collect_secrets(self):
         app, backup = self.paths()
         from environment import sensitive
+        items = set()
+
+        def add_secret(val):
+            if isinstance(val, str) and len(val) >= 4:
+                items.add(val)
+                unescaped = val.replace('$$', '$')
+                if len(unescaped) >= 4:
+                    items.add(unescaped)
+
         for path in (app / 'vaultwarden.env', backup / 'backup.env'):
-            for key, value in read_vars(path).items():
-                if sensitive(key, value) and value and len(value) >= 4:
-                    raw = raw.replace(value, '[已隐藏]').replace(value.replace('$$', '$'), '[已隐藏]')
-        if read_vars(self.memory).get('PANEL_PROXY_KIND') == 'npm':
             try:
+                env_vars = read_vars(path)
+            except (OSError, UnicodeDecodeError):
+                continue
+            for key, value in env_vars.items():
+                if sensitive(key, value) and value:
+                    add_secret(value)
+                if key == 'MAIL_SMTP_VARIABLES' and value:
+                    try:
+                        tokens = shlex.split(value)
+                    except ValueError:
+                        tokens = []
+                        for match in re.finditer(r"smtp-auth-password=(?:'([^']*)'|\"([^\"]*)\"|(\S+))", value):
+                            add_secret(next((g for g in match.groups() if g is not None), ''))
+                    for token in tokens:
+                        if token.startswith('smtp-auth-password='):
+                            add_secret(token.split('=', 1)[1])
+
+        rclone_conf = backup / 'vw-backup-config/rclone/rclone.conf'
+        try:
+            if rclone_conf.is_file() and rclone_conf.stat().st_size <= 4 * 1024 * 1024:
+                parser = configparser.ConfigParser(interpolation=None)
+                parser.read(rclone_conf)
+                for section in parser.sections():
+                    for key, value in parser.items(section):
+                        low_key = key.strip().lower()
+                        if low_key not in _RCLONE_SECRET_KEYS or not value:
+                            continue
+                        add_secret(value)
+                        if low_key == 'token':
+                            try:
+                                parsed_tok = json.loads(value)
+                            except ValueError:
+                                parsed_tok = None
+                            if isinstance(parsed_tok, dict):
+                                for tk in ('access_token', 'refresh_token', 'id_token'):
+                                    add_secret(parsed_tok.get(tk))
+        except (OSError, configparser.Error, UnicodeDecodeError):
+            pass
+
+        try:
+            if read_vars(self.memory).get('PANEL_PROXY_KIND') == 'npm':
                 password = self.npm_credentials().get('password', '')
                 if password:
-                    raw = raw.replace(password, '[已隐藏]')
-            except (ValueError, OSError, KeyError):
-                pass
+                    add_secret(password)
+        except (ValueError, OSError, KeyError, UnicodeDecodeError):
+            pass
+
+        return sorted(items, key=len, reverse=True)
+
+    def _redact(self, raw, secrets_list=None):
+        if secrets_list is None:
+            secrets_list = self._collect_secrets()
+        for item in secrets_list:
+            if item in raw:
+                raw = raw.replace(item, '[已隐藏]')
         return re.sub(r'(Creating a new user: [^\r\n]* with password: )[^\r\n]*', r'\1[已隐藏]', raw, flags=re.IGNORECASE)
 
-    def _command(self, args, input_text=None, secret=False):
+    def _command(self, args, input_text=None, secret=False, container_name=None):
+        secrets_snapshot = None if secret else self._collect_secrets()
         if not secret:
             with self.mutex:
                 if self.logfile:
-                    self.logfile.write(self._redact('正在执行：' + ' '.join(args[:3]) + '\n').encode())
+                    self.logfile.write(self._redact('正在执行：' + ' '.join(args[:3]) + '\n', secrets_snapshot).encode())
                     self.logfile.flush()
             if subprocess.run is _REAL_SUBPROCESS_RUN:
                 try:
@@ -648,6 +1059,7 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                 collected = 0
                 deadline = time.monotonic() + 900
                 selector = selectors.DefaultSelector()
+                timed_out = False
                 try:
                     if input_text is not None:
                         try:
@@ -658,21 +1070,39 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                     fd = proc.stdout.fileno()
                     selector.register(fd, selectors.EVENT_READ)
                     buf = bytearray()
-                    line_limit = 8192
+                    max_secret_len = len(secrets_snapshot[0]) if secrets_snapshot else 0
+                    overlap = min(max_secret_len, 16384)
+                    line_limit = max(8192, overlap + 4096)
+                    carry = ''
 
-                    def flush_bytes(raw_bytes):
+                    def write_redacted(text_out):
                         nonlocal collected
-                        if not raw_bytes:
+                        if not text_out:
                             return
-                        text_line = self._redact(raw_bytes.decode('utf-8', 'replace'))
                         if collected < 256000:
-                            take = text_line[:256000 - collected]
+                            take = text_out[:256000 - collected]
                             chunks.append(take)
                             collected += len(take)
                         with self.mutex:
                             if self.logfile:
-                                self.logfile.write(text_line.encode())
+                                self.logfile.write(text_out.encode())
                                 self.logfile.flush()
+
+                    def flush_bytes(raw_bytes, final=True):
+                        nonlocal carry
+                        piece = raw_bytes.decode('utf-8', 'replace') if raw_bytes else ''
+                        combined = carry + piece
+                        if not combined:
+                            return
+                        redacted = self._redact(combined, secrets_snapshot)
+                        if final or overlap <= 0:
+                            carry = ''
+                            write_redacted(redacted)
+                        elif len(redacted) <= overlap:
+                            carry = redacted
+                        else:
+                            carry = redacted[-overlap:]
+                            write_redacted(redacted[:-overlap])
 
                     while True:
                         remaining = deadline - time.monotonic()
@@ -691,7 +1121,7 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                                 break
                             idx = nl if cr == -1 else (cr if nl == -1 else min(nl, cr))
                             end = idx + 2 if buf[idx:idx + 2] == b'\r\n' else idx + 1
-                            flush_bytes(bytes(buf[:end]))
+                            flush_bytes(bytes(buf[:end]), final=True)
                             del buf[:end]
                         while len(buf) >= line_limit:
                             cut = line_limit
@@ -699,16 +1129,17 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                                 cut -= 1
                             if cut > line_limit - 4 and (buf[cut - 1] & 0xC0) == 0xC0:
                                 cut -= 1
-                            flush_bytes(bytes(buf[:cut]))
+                            flush_bytes(bytes(buf[:cut]), final=False)
                             del buf[:cut]
-                    if buf:
-                        flush_bytes(bytes(buf))
+                    if buf or carry:
+                        flush_bytes(bytes(buf), final=True)
                         buf.clear()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise subprocess.TimeoutExpired(args, 900)
                     returncode = proc.wait(timeout=remaining)
                 except subprocess.TimeoutExpired:
+                    timed_out = True
                     raise ValueError('操作超时，请检查容器日志后再重试。')
                 finally:
                     try:
@@ -734,6 +1165,8 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                             proc.wait(timeout=5)
                         except (OSError, subprocess.TimeoutExpired):
                             pass
+                    if timed_out:
+                        _cleanup_timed_out_container(args, container_name)
                 raw = ''.join(chunks)
                 if returncode:
                     raise ValueError('命令执行失败，请查看任务详情。')
@@ -744,11 +1177,12 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                 result = subprocess.run(args, input=input_text.encode() if input_text is not None else None,
                                         stdout=output, stderr=errors if secret else output, timeout=900)
             except subprocess.TimeoutExpired:
+                _cleanup_timed_out_container(args, container_name)
                 raise ValueError('操作超时，请检查容器日志后再重试。')
             output.seek(0)
             raw = output.read(4*1024*1024 if secret else 256000).decode('utf-8', 'replace')
         if not secret:
-            raw = self._redact(raw)
+            raw = self._redact(raw, secrets_snapshot)
             with self.mutex:
                 if self.logfile:
                     self.logfile.write(raw.encode())
@@ -756,6 +1190,70 @@ class Manager(ManagedProxyMixin, OperationsMixin):
         if result.returncode:
             raise ValueError('命令执行失败，请查看任务详情。' if not secret else '操作失败，请检查连接与配置。凭据未写入日志。')
         return raw
+
+    def _resolve_caddy_target(self, memory):
+        if memory.get('CADDY_EXISTS') == 'false':
+            return 'caddy'
+        target = memory.get('EXISTING_CADDY_ID', '').strip()
+        if target:
+            try:
+                probe = subprocess.run(
+                    ['docker', 'inspect', '--format', '{{.State.Running}}', target],
+                    capture_output=True, text=True, timeout=10,
+                )
+                if probe.returncode == 0 and (getattr(probe, 'stdout', '') or '').strip() == 'true':
+                    return target
+            except (OSError, subprocess.SubprocessError):
+                pass
+        caddy_dir = memory.get('CADDY_DIR', '').strip()
+        if caddy_dir:
+            try:
+                expected = (Path(caddy_dir) / 'Caddyfile').resolve()
+                listed = subprocess.run(['docker', 'ps', '-q'], capture_output=True, text=True, timeout=10)
+                ids = [cid.strip() for cid in (getattr(listed, 'stdout', '') or '').splitlines() if cid.strip()] if listed.returncode == 0 else []
+                if ids:
+                    inspected = subprocess.run(
+                        ['docker', 'inspect', '--format', '{{json .}}', *ids],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    if inspected.returncode == 0:
+                        for line in (getattr(inspected, 'stdout', '') or '').splitlines():
+                            if not line.strip():
+                                continue
+                            info = json.loads(line)
+                            for mount in info.get('Mounts') or []:
+                                src = mount.get('Source', '')
+                                dst = mount.get('Destination', '')
+                                if not src:
+                                    continue
+                                try:
+                                    src_path = Path(src).resolve()
+                                except OSError:
+                                    continue
+                                if (dst == '/etc/caddy/Caddyfile' and src_path == expected) or (
+                                    dst == '/etc/caddy' and expected.parent == src_path
+                                ):
+                                    cid = info.get('Id') or (info.get('Name') or '').lstrip('/')
+                                    if cid:
+                                        return cid
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+                pass
+        return target or 'caddy'
+
+    def _vaultwarden_running_on(self, network):
+        try:
+            probe = subprocess.run(
+                ['docker', 'inspect', '--format', '{{.State.Running}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}', 'vaultwarden'],
+                capture_output=True, text=True, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if probe.returncode != 0:
+            return False
+        parts = (getattr(probe, 'stdout', '') or '').strip().split()
+        if not parts or parts[0] != 'true':
+            return False
+        return (not network) or (network in parts[1:])
 
     def _deploy_core(self, action='deploy'):
         app, backup = self.paths()
@@ -766,9 +1264,10 @@ class Manager(ManagedProxyMixin, OperationsMixin):
             raise ValueError('请先在密码库配置页设置管理口令。')
         self._command(['docker', 'compose', 'version'])
         network = memory.get('DOCKER_NET')
-        if memory.get('PROXY_MODE') == 'docker_ext' and not memory.get('PANEL_PROXY_KIND'):
+        active_proxy = self._active_managed_proxy(memory)
+        if memory.get('PROXY_MODE') == 'docker_ext' and not active_proxy:
             existing_network(network)
-        if memory.get('PANEL_PROXY_KIND') in ('npm', 'nginx'):
+        if active_proxy in ('npm', 'nginx'):
             settings = self.proxy_settings()
             ensure_proxy_ports(settings['kind'], self.proxy_folder(), settings.get('admin_port'))
         if memory.get('PROXY_MODE') == 'caddy' and memory.get('CADDY_EXISTS') == 'false':
@@ -776,9 +1275,13 @@ class Manager(ManagedProxyMixin, OperationsMixin):
         if network:
             result = subprocess.run(['docker', 'network', 'inspect', network], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
             if result.returncode:
-                if memory.get('PROXY_MODE') == 'docker_ext' and not memory.get('PANEL_PROXY_KIND'):
+                if memory.get('PROXY_MODE') == 'docker_ext' and not active_proxy:
                     raise ValueError('反代网络已不存在，请恢复原网络后重新部署。')
                 self._command(['docker', 'network', 'create', network])
+        proxy_first = active_proxy in ('npm', 'nginx') and self._vaultwarden_running_on(network)
+        if proxy_first:
+            # Configure/renew proxy certificate before restarting an already-running Vaultwarden on a new DOMAIN.
+            self.deploy_managed_proxy(upgrade=action == 'upgrade')
         if action == 'upgrade':
             self._command(compose(app, 'pull'))
         self._command(compose(app, 'up', '-d'))
@@ -787,10 +1290,10 @@ class Manager(ManagedProxyMixin, OperationsMixin):
             if action == 'upgrade':
                 self._command(compose(caddy_dir, 'pull'))
             self._command(compose(caddy_dir, 'up', '-d'))
-        if memory.get('PANEL_PROXY_KIND') in ('npm', 'nginx'):
+        if active_proxy in ('npm', 'nginx') and not proxy_first:
             self.deploy_managed_proxy(upgrade=action=='upgrade')
         if memory.get('PROXY_MODE') == 'caddy':
-            caddy_target = memory.get('EXISTING_CADDY_ID') or 'caddy'
+            caddy_target = self._resolve_caddy_target(memory)
             last_error = None
             for attempt in range(5):
                 try:
@@ -840,7 +1343,8 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                     raw = self._command([local_argon2, salt, '-e', '-id', '-m', '16', '-t', '3', '-p', '4'], password, secret=True)
                 else:
                     self.emit('正在通过容器工具加密管理口令（首次可能需拉取轻量镜像）…')
-                    raw = self._command(['docker', 'run', '--rm', '-i', 'alpine:3.20', 'sh', '-c',
+                    cname = 'vwp-argon2-' + secrets.token_hex(6)
+                    raw = self._command(['docker', 'run', '--rm', '--name', cname, '-i', 'alpine:3.20', 'sh', '-c',
                         'apk add --no-cache argon2 >/dev/null 2>&1 && argon2 "$1" -e -id -m 16 -t 3 -p 4',
                         'hash', salt], password, secret=True)
                 match = re.search(r'\$argon2id\$[^\s\'"`]+', raw)
@@ -858,7 +1362,8 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                     raise ValueError('rclone.conf 格式损坏，请检查配置文件。') from None
                 previous = dict(parser['PanelWebDAV']) if 'PanelWebDAV' in parser else {}
                 if password['password']:
-                    obscured = self._command(['docker', 'run', '--rm', '-i', 'ttionya/vaultwarden-backup:latest',
+                    obscure_name = 'vwp-rclone-' + secrets.token_hex(6)
+                    obscured = self._command(['docker', 'run', '--rm', '--name', obscure_name, '-i', 'ttionya/vaultwarden-backup:latest',
                         'rclone', 'obscure', '-'], password['password'] + '\n', secret=True).strip()
                     if not re.fullmatch(r'[A-Za-z0-9_+/=-]+', obscured):
                         raise ValueError('WebDAV 密码处理失败，原配置未修改。')
@@ -867,24 +1372,60 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                     if not obscured:
                         raise ValueError('首次连接请填写 WebDAV 密码。')
                 block = '[PanelWebDAV]\ntype = webdav\nvendor = other\nurl = %s\nuser = %s\npass = %s\n' % (password['url'], password['user'], obscured)
-                original = config.read_text() if config.exists() else ''
-                candidate = re.sub(r'(?ms)^\[PanelWebDAV\]\s*\n.*?(?=^\[|\Z)', '', original) + '\n' + block
+                had_config = config.exists()
+                original = config.read_text() if had_config else ''
+                cleaned = re.sub(r'(?ms)^\[PanelWebDAV\][^\n]*(?:\n|\Z).*?(?=^\[|\Z)', '', original).rstrip('\n')
+                candidate = (cleaned + '\n\n' + block) if cleaned else block
                 with tempfile.TemporaryDirectory(dir=self.state) as directory:
                     trial = Path(directory) / 'rclone.conf'
                     write_private(trial, candidate)
-                    base = ['docker', 'run', '--rm', '-v', str(trial) + ':/config/rclone/rclone.conf:ro', '--entrypoint','rclone',
-                            'ttionya/vaultwarden-backup:latest']
                     target = 'PanelWebDAV:' + password['directory']
                     try:
-                        self._command(base + ['mkdir', target], secret=True)
-                        self._command(base + ['lsd', target], secret=True)
+                        for subcmd in ('mkdir', 'lsd'):
+                            probe_name = 'vwp-rclone-' + secrets.token_hex(6)
+                            self._command(
+                                ['docker', 'run', '--rm', '--name', probe_name, '-v', str(trial) + ':/config/rclone/rclone.conf:ro',
+                                 '--entrypoint', 'rclone', 'ttionya/vaultwarden-backup:latest', subcmd, target],
+                                secret=True,
+                            )
                     except ValueError:
                         raise ValueError('无法连接 WebDAV，请检查地址、账号和目录权限。原目标未修改。')
-                if config.exists():
+                if had_config:
                     write_private(config.with_name('rclone.conf.panel-backup'), original)
                 write_private(config, candidate)
-                update_vars(backup / 'backup.env', {'RCLONE_REMOTE_NAME': 'PanelWebDAV', 'RCLONE_REMOTE_DIR': password['directory']})
-                self.logfile.write(('WebDAV 连接验证成功，配置未变化，无需重新应用。\n' if before.get('backup')==self.revision('backup') else 'WebDAV 连接验证成功，配置已保存。应用备份配置后加载新目标。\n').encode())
+                try:
+                    from backup_targets import read as read_targets, save as save_targets
+                    existing_targets = read_targets(self)
+                    new_dir = password['directory']
+                    matched = None
+                    others = []
+                    for row in existing_targets:
+                        if row['name'] == 'PanelWebDAV' and row['directory'] == new_dir:
+                            if matched is None:
+                                matched = {**row, 'enabled': True}
+                        else:
+                            others.append(row)
+                    if matched is None:
+                        if len(others) >= 20:
+                            raise ValueError('备份目标已达上限（20 个），请先移除一个目标后再连接。')
+                        matched = {'name': 'PanelWebDAV', 'directory': new_dir, 'enabled': True}
+                    save_targets(self, [matched, *others])
+                except Exception:
+                    try:
+                        if had_config:
+                            write_private(config, original)
+                        else:
+                            config.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                msg = ('WebDAV 连接验证成功，配置未变化，无需重新应用。\n'
+                       if before.get('backup') == self.revision('backup')
+                       else 'WebDAV 连接验证成功，配置已保存。应用备份配置后加载新目标。\n')
+                with self.mutex:
+                    if self.logfile:
+                        self.logfile.write(msg.encode())
+                        self.logfile.flush()
             elif action in ('logs', 'backup-logs'):
                 self._command(['docker', 'logs', '--tail', '150', 'vaultwarden' if action == 'logs' else 'vaultwarden-backup'])
             elif action == 'stop':

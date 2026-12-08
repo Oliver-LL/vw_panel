@@ -357,11 +357,12 @@ auto_recover_conf() {
                         CADDY_DIR=$(dirname "$CADDY_FILE_SRC")
                         if [ -f "$CADDY_DIR/docker-compose.yml" ]; then
                             set_conf_var "CADDY_EXISTS" "\"false\""
+                            set_conf_var "EXISTING_CADDY_ID" "\"\""
                         else
                             set_conf_var "CADDY_EXISTS" "\"true\""
+                            set_conf_var "EXISTING_CADDY_ID" "\"$CADDY_CID\""
                         fi
                         set_conf_var "CADDY_DIR" "\"$CADDY_DIR\""
-                        set_conf_var "EXISTING_CADDY_ID" "\"$CADDY_CID\""
                     fi
                     set_conf_var "DOCKER_NET" "\"$matched_net\""
                     set_conf_var "DOCKER_NET_OWNED" "\"false\""
@@ -388,10 +389,10 @@ auto_recover_conf() {
                 fi
 
                 # 同步找回网页面板托管的 NPM / Nginx 反代状态
-                if [ -f "$VW_DIR/npm/settings.json" ]; then
+                if [ -f "$VW_DIR/npm/settings.json" ] && [ -f "$VW_DIR/npm/managed.json" ]; then
                     set_conf_var "PANEL_PROXY_KIND" "\"npm\""
                     set_conf_var "PANEL_PROXY_DIR" "\"$VW_DIR/npm\""
-                elif [ -f "$VW_DIR/nginx/settings.json" ]; then
+                elif [ -f "$VW_DIR/nginx/settings.json" ] && [ -f "$VW_DIR/nginx/managed.json" ]; then
                     set_conf_var "PANEL_PROXY_KIND" "\"nginx\""
                     set_conf_var "PANEL_PROXY_DIR" "\"$VW_DIR/nginx\""
                 fi
@@ -628,13 +629,13 @@ hash_admin_token_with_docker() {
 
     salt=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
     _tmpout=$(mktemp)
+    chmod 600 "$_tmpout" 2>/dev/null || true
     _register_tmp_file "$_tmpout"
 
-    docker run --rm \
-        -e VW_PWD="$raw_token" \
+    printf '%s' "$raw_token" | docker run --rm -i \
         -e VW_SALT="$salt" \
         alpine:3.20 \
-        sh -c 'apk add --no-cache argon2 >/dev/null 2>&1 && printf "%s" "$VW_PWD" | argon2 "$VW_SALT" -e -id -m 16 -t 3 -p 4' \
+        sh -c 'apk add --no-cache argon2 </dev/null >/dev/null 2>&1 && exec argon2 "$VW_SALT" -e -id -m 16 -t 3 -p 4' \
         > "$_tmpout" 2>/dev/null &
     _spinner $!
     wait $! 2>/dev/null || true
@@ -945,12 +946,77 @@ wait_for_vaultwarden_ready() {
     return 1
 }
 
+_panel_clear_backup_pause() {
+    [ -n "${_VW_BACKUP_DIR:-}" ] || return 0
+    local meta_file="${_VW_BACKUP_DIR}/panel-targets.json"
+    [ -f "$meta_file" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - "$meta_file" <<'PY' >/dev/null 2>&1 || true
+import json, os, pathlib, secrets, sys
+path = pathlib.Path(sys.argv[1])
+try:
+    data = json.loads(path.read_text())
+except (OSError, ValueError):
+    raise SystemExit(0)
+if not isinstance(data, dict) or not data.get('paused_for_targets'):
+    raise SystemExit(0)
+data['paused_for_targets'] = False
+tmp = path.with_name(path.name + '.' + secrets.token_hex(6))
+fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+try:
+    with os.fdopen(fd, 'w') as fh:
+        fh.write(json.dumps(data, ensure_ascii=False) + '\n')
+    os.replace(tmp, path)
+finally:
+    tmp.unlink(missing_ok=True)
+PY
+}
+
+_panel_clear_application_scope() {
+    [ "${VW_WEB_MODE:-0}" = "1" ] || return 0
+    local app_file="${VW_PANEL_STATE:-/var/lib/vw-panel}/application.json"
+    [ -f "$app_file" ] || return 0
+    [ "$#" -gt 0 ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - "$app_file" "$@" <<'PY' >/dev/null 2>&1 || true
+import json, os, pathlib, secrets, sys
+path = pathlib.Path(sys.argv[1])
+scopes = sys.argv[2:]
+try:
+    data = json.loads(path.read_text())
+except (OSError, ValueError):
+    path.unlink(missing_ok=True)
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    path.unlink(missing_ok=True)
+    raise SystemExit(0)
+changed = False
+for scope in scopes:
+    if data.pop(scope, None) is not None:
+        changed = True
+if not changed:
+    raise SystemExit(0)
+if not data:
+    path.unlink(missing_ok=True)
+    raise SystemExit(0)
+tmp = path.with_name(path.name + '.' + secrets.token_hex(6))
+fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+try:
+    with os.fdopen(fd, 'w') as fh:
+        fh.write(json.dumps(data, ensure_ascii=False))
+    os.replace(tmp, path)
+finally:
+    tmp.unlink(missing_ok=True)
+PY
+}
+
 restart_vaultwarden_service_apply() {
     if [ -z "$VW_DIR" ] || [ ! -f "$_VW_COMPOSE_FILE" ]; then
         return 1
     fi
 
-    compose_up_dir "$_VW_APP_DIR"
+    compose_up_dir "$_VW_APP_DIR" || return $?
+    _panel_clear_application_scope core
 }
 
 restart_backup_service_apply() {
@@ -958,7 +1024,9 @@ restart_backup_service_apply() {
         return 1
     fi
 
-    compose_up_force_recreate_dir "$_VW_BACKUP_DIR"
+    compose_up_force_recreate_dir "$_VW_BACKUP_DIR" || return $?
+    _panel_clear_backup_pause
+    _panel_clear_application_scope backup
 }
 
 prompt_restart_vaultwarden_if_running() {
@@ -2409,6 +2477,8 @@ configure_backup_remote_targets() {
     set_conf_var "BACKUP_REMOTE_TARGETS" "\"$BACKUP_REMOTE_TARGETS\""
     BACKUP_MODE="remote"
     set_conf_var "BACKUP_MODE" "\"$BACKUP_MODE\""
+    _panel_clear_backup_pause
+    _panel_clear_application_scope backup
 
     echo -e "${GREEN}✅ 远程上传目标已更新，共启用 ${#selected_targets[@]} 个目标。${NC}"
     show_backup_remote_targets_summary
@@ -2866,7 +2936,9 @@ write_caddy_managed_block() {
     cat <<EOF >> "$caddy_file"
 $(vw_caddy_block_begin "$host")
 $host {
-    reverse_proxy vaultwarden:80
+    reverse_proxy vaultwarden:80 {
+        header_up X-Real-IP {remote_host}
+    }
 }
 $(vw_caddy_block_end "$host")
 
@@ -3676,6 +3748,8 @@ generate_configs() {
                 CADDY_DIR=${input_caddy:-$VW_DEFAULT_CADDY_DIR}
                 set_conf_var "CADDY_EXISTS" "\"false\""
                 set_conf_var "CADDY_DIR" "\"$CADDY_DIR\""
+                set_conf_var "EXISTING_CADDY_ID" "\"\""
+                EXISTING_CADDY_ID=""
             fi
         fi
     fi
@@ -4045,6 +4119,8 @@ setup_backup_service() {
     set_env_var "$_BACKUP_ENV_FILE" "BACKUP_KEEP_DAYS" "$keep_days"
     set_env_var "$_BACKUP_ENV_FILE" "TIMEZONE" "$backup_timezone"
     chmod 600 "$_BACKUP_ENV_FILE" 2>/dev/null || true
+    _panel_clear_backup_pause
+    _panel_clear_application_scope backup
 
     cat <<EOF > "$_VW_BACKUP_COMPOSE_FILE"
 services:
@@ -4261,6 +4337,7 @@ start_core_service() {
     
     echo -e "${YELLOW}正在启动 Vaultwarden 主服务...${NC}"
     compose_up_dir "$_VW_APP_DIR"
+    _panel_clear_application_scope core
 
     if [ "$PROXY_MODE" == "caddy" ]; then
         echo -e "${YELLOW}正在同步处理内置 Caddy 代理服务...${NC}"
@@ -4295,6 +4372,7 @@ stop_core_service() {
 
     cd "$_VW_APP_DIR" || { echo -e "${RED}❌ 主服务目录不存在${NC}"; return 1; }
     compose_stop_service_dir "$_VW_APP_DIR" "$VW_CONTAINER_NAME"
+    _panel_clear_application_scope core
     _refresh_docker_cache
 
     if service_running "$VW_CONTAINER_NAME"; then
@@ -4330,6 +4408,8 @@ start_backup_service() {
     echo -e "${YELLOW}👉 接下来会重建备份容器，并确保最新的远程存储配置已经装载。${NC}"
     cd "$_VW_BACKUP_DIR" || { echo -e "${RED}❌ 备份服务目录不存在${NC}"; return 1; }
     compose_up_force_recreate_dir "$_VW_BACKUP_DIR"
+    _panel_clear_backup_pause
+    _panel_clear_application_scope backup
     sleep 3
     _refresh_docker_cache
     sync_backup_mode_state
@@ -4358,6 +4438,8 @@ stop_backup_service() {
 
     cd "$_VW_BACKUP_DIR" || { echo -e "${RED}❌ 备份服务目录不存在${NC}"; return 1; }
     compose_stop_service_dir "$_VW_BACKUP_DIR" "backup"
+    _panel_clear_backup_pause
+    _panel_clear_application_scope backup
     _refresh_docker_cache
     sync_backup_mode_state
 
@@ -4386,6 +4468,7 @@ update_services() {
     wait $! 2>/dev/null || true
     echo -e "${YELLOW}正在重启容器并应用新版本...${NC}"
     compose_up_remove_orphans_dir "$_VW_APP_DIR"
+    _panel_clear_application_scope core
     
     if [ -f "$_VW_BACKUP_COMPOSE_FILE" ]; then
         _refresh_docker_cache
@@ -4398,6 +4481,8 @@ update_services() {
         targets_disabled=$(get_env_var "$_BACKUP_ENV_FILE" "VW_PANEL_TARGETS_DISABLED" 2>/dev/null)
         if [ "$backup_was_running" = "true" ] && [ "$targets_disabled" != "true" ] && [ "$(count_backup_remote_targets)" -gt 0 ]; then
             compose_up_remove_orphans_dir "$_VW_BACKUP_DIR" 2>/dev/null || true
+            _panel_clear_backup_pause
+            _panel_clear_application_scope backup
         else
             echo -e "${YELLOW}💡 备份服务镜像已拉取；因备份服务当前未运行或未启用有效目标，保持停止状态。${NC}"
         fi
@@ -5024,6 +5109,12 @@ test_backup_mail_notification() {
         echo -e "${RED}❌ 当前未检测到收件邮箱 [MAIL_TO]，无法发送测试邮件。${NC}"
         return 1
     fi
+    case "$test_mail_to" in
+        -*)
+            echo -e "${RED}❌ 收件邮箱 [MAIL_TO] 格式不正确（不能以 - 开头），无法发送测试邮件。${NC}"
+            return 1
+            ;;
+    esac
 
     local reader=""
     local env_tmp=""
@@ -5062,7 +5153,7 @@ test_backup_mail_notification() {
 
             subject="Vaultwarden Backup Test Mail"
             body="This is a test message from vaultwarden-backup."
-            printf "%s\n" "$body" | sh -c "exec s-nail $MAIL_SMTP_VARIABLES -s \"\$1\" \"\$2\"" sh "$subject" "$MAIL_TO"
+            printf "%s\n" "$body" | sh -c "exec s-nail $MAIL_SMTP_VARIABLES -s \"\$1\" -- \"\$2\"" sh "$subject" "$MAIL_TO"
         ' 2>&1) || test_status=$?
     [ -n "$env_tmp" ] && rm -f "$env_tmp"
 
@@ -5490,6 +5581,10 @@ uninstall_backup_service() {
     cd / && rm -rf "$_VW_BACKUP_DIR"
     BACKUP_MODE="none"
     set_conf_var "BACKUP_MODE" "\"$BACKUP_MODE\""
+    _panel_clear_application_scope backup
+    if [ "${VW_WEB_MODE:-0}" = "1" ]; then
+        rm -f "${VW_PANEL_STATE:-/var/lib/vw-panel}/storage-targets.json" 2>/dev/null || true
+    fi
     echo -e "${GREEN}✅ 备份服务、配置与本地备份目录已清理。${NC}"
     return 0
 }
@@ -5504,9 +5599,11 @@ uninstall_core_service() {
         return 2
     fi
 
+    local backup_stopped_during_core_uninstall=false
     if [ -f "$_VW_BACKUP_COMPOSE_FILE" ]; then
         echo -e "${YELLOW}💡 检测到备份服务已启用。卸载主服务前会先停止备份容器，避免空转重启。${NC}"
         compose_down_dir "$_VW_BACKUP_DIR"
+        backup_stopped_during_core_uninstall=true
     fi
 
     domain=$(extract_domain_host "$(get_env_var "$_VW_ENV_FILE" "DOMAIN")")
@@ -5578,8 +5675,10 @@ uninstall_core_service() {
 
     rm -f "$_VW_COMPOSE_FILE" "$_VW_ENV_FILE" 2>/dev/null || true
     cd / && rm -rf "$_VW_APP_DIR"
-    if [ "${VW_WEB_MODE:-0}" = "1" ]; then
-        rm -f /var/lib/vw-panel/application.json 2>/dev/null || true
+    if [ "$backup_stopped_during_core_uninstall" = true ]; then
+        _panel_clear_application_scope core backup
+    else
+        _panel_clear_application_scope core
     fi
     echo -e "${GREEN}✅ Vaultwarden 主服务与数据已清除。${NC}"
     return 0
@@ -5751,6 +5850,11 @@ uninstall_services() {
 if [ -n "${VW_PANEL_LOCK:-}" ]; then
     exec 9>"$VW_PANEL_LOCK"
     flock -n 9 || { echo "另一个网页或 SSH 网页分支控制台正在运行。"; exit 1; }
+    _vw_updater="$(dirname -- "${BASH_SOURCE[0]}")/web/updater.py"
+    if [ -f "$_vw_updater" ] && command -v python3 >/dev/null 2>&1; then
+        python3 "$_vw_updater" busy --state-dir "$(dirname -- "$VW_PANEL_LOCK")" || exit 1
+    fi
+    unset _vw_updater
 fi
 check_dependencies
 auto_recover_conf

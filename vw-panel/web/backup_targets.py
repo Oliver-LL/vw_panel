@@ -9,6 +9,9 @@ import subprocess
 
 SENTINEL='__vwp_disabled_targets__'
 
+def _has_bad_control(value):
+    return any(ord(c)<32 or 0x7f<=ord(c)<=0x9f or c in ('\u2028','\u2029') for c in value)
+
 def files(manager):
     _,folder=manager.paths();return folder/'backup.env',folder/'panel-targets.json'
 
@@ -52,13 +55,21 @@ def normalize(manager,targets):
     previous=read(manager);result=[];ids=set();destinations=set()
     for row in targets:
         if not isinstance(row,dict):raise ValueError('备份目标格式不正确。')
-        name=text(row.get('name',''),'存储名称',64);directory=text(row.get('directory',''),'保存目录',512);enabled=row.get('enabled',True)
+        raw_name=row.get('name','');raw_dir=row.get('directory','')
+        if (isinstance(raw_name,str) and _has_bad_control(raw_name)) or (isinstance(raw_dir,str) and _has_bad_control(raw_dir)):
+            raise ValueError('备份目标包含非法控制字符。')
+        name=text(raw_name,'存储名称',64);directory=text(raw_dir,'保存目录',512);enabled=row.get('enabled',True)
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',name) or not isinstance(enabled,bool):raise ValueError('请选择有效的存储和启用状态。')
         if enabled and name not in parser:raise ValueError('启用前请先配置对应的存储连接。')
         if not directory or '..' in Path(directory).parts:raise ValueError('请填写有效的保存目录。')
-        if name in parser and parser[name].get('type','')=='s3' and not directory.strip('/'):raise ValueError('S3/R2 保存目录必须包含 Bucket。')
-        from backup_result import retained_directory
-        if name in parser and parser[name].get('type','').lower()=='local':directory=retained_directory(directory)
+        if name in parser and parser[name].get('type','').lower()=='s3' and not directory.strip('/'):raise ValueError('S3/R2 保存目录必须包含 Bucket。')
+        from backup_result import STORE, retained_directory
+        if name in parser and parser[name].get('type','').lower()=='local':
+            if not directory.startswith('/'):raise ValueError('本机目录请使用绝对路径。')
+            cleaned=('/'+'/'.join(part for part in Path(directory).parts if part not in ('/','//'))).rstrip('/') or '/'
+            directory=retained_directory(cleaned)
+            if directory!=STORE and not directory.startswith(STORE+'/'):
+                raise ValueError('本机备份目录必须位于 /vwp/backups 下（备份容器仅默认挂载 ./backups:/vwp/backups），否则容器重建后备份将丢失。')
         old=next((item for item in previous if item['name']==name and item['directory']==directory),{})
         identity=row.get('id') or old.get('id') or secrets.token_hex(12)
         if not isinstance(identity,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',identity) or identity in ids:raise ValueError('目标标识重复或不正确。')
@@ -74,7 +85,9 @@ def save(manager,targets,paused=None):
     except ValueError:pass
     if not isinstance(prior,dict):prior={}
     active=[{'name':row['name'],'directory':row['directory']} for row in targets if row['enabled']]
-    lines=[line for line in original.splitlines() if not re.fullmatch(r'RCLONE_REMOTE_(NAME|DIR)(_[0-9]+)?|VW_PANEL_TARGETS_DISABLED',line.split('=',1)[0])]
+    raw_lines=original.split('\n')
+    if raw_lines and raw_lines[-1]=='':raw_lines.pop()
+    lines=[line.rstrip('\r') for line in raw_lines if not re.fullmatch(r'RCLONE_REMOTE_(NAME|DIR)(_[0-9]+)?|VW_PANEL_TARGETS_DISABLED',line.rstrip('\r').split('=',1)[0])]
     values={}
     for index,row in enumerate(active):
         suffix='' if not index else '_'+str(index);values['RCLONE_REMOTE_NAME'+suffix]=row['name'];values['RCLONE_REMOTE_DIR'+suffix]=row['directory']
@@ -113,6 +126,7 @@ def apply(manager,targets,restore_extra=None):
     except ValueError:pass
     resume=paused and any(row['enabled'] for row in targets) and running('vaultwarden')
     save(manager,targets,paused=paused)
+    started=False
     try:
         if not any(row['enabled'] for row in targets):
             if was_running:manager._command(manager.compose(env_file.parent,'stop'))
@@ -120,6 +134,7 @@ def apply(manager,targets,restore_extra=None):
             save(manager,targets,paused=was_running or paused)
             manager.note_applied('backup');manager.emit('所有目标已停用，备份服务已暂停；配置和已有备份保留。')
         elif was_running or resume:
+            started=True
             manager._command(manager.compose(env_file.parent,'up','-d','--force-recreate'))
             if not running('vaultwarden-backup'):raise ValueError('备份服务未能运行，目标设置已恢复。')
             save(manager,targets,paused=False);manager.note_applied('backup');manager.emit('备份目标已保存并应用，正在运行的服务已加载最新目标。')
@@ -137,6 +152,9 @@ def apply(manager,targets,restore_extra=None):
         if was_running:
             try:manager._command(manager.compose(env_file.parent,*(['up','-d','--force-recreate'] if restored else ['stop'])))
             except Exception:manager.emit('旧目标配置已恢复，但备份服务未能恢复运行，请检查备份日志。')
+        elif started:
+            try:manager._command(manager.compose(env_file.parent,'stop'))
+            except Exception:manager.emit('旧目标配置已恢复，但未能停止刚启动的备份服务，请检查容器状态。')
         raise
 
 def clear_pause(manager):

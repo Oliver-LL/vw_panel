@@ -11,38 +11,123 @@ def retained_directory(value):
     if value==WORK or value.startswith(WORK+'/'):return STORE+value[len(WORK):]
     return value
 
+def _split_yaml_comment(line):
+    in_single=False;in_double=False
+    for idx,ch in enumerate(line):
+        if ch=="'" and not in_double:in_single=not in_single
+        elif ch=='"' and not in_single:in_double=not in_double
+        elif ch=='#' and not in_single and not in_double and (idx==0 or line[idx-1].isspace()):
+            return line[:idx],line[idx:]
+    return line,''
+
+def _rewrite_compose_mounts(original):
+    revised_lines=[]
+    for line in original.split('\n'):
+        code,comment=_split_yaml_comment(line)
+        if not code.strip():
+            revised_lines.append(line);continue
+        updated=re.sub(r'(?<=:)/bitwarden/backup(?=[:\"\x27\s]|$)',STORE,code)
+        if WORK in updated:
+            raise ValueError('备份使用了自定义临时目录挂载，请将持久目录改挂载到 /vwp/backups，再重启并应用备份服务。')
+        revised_lines.append(updated+comment)
+    return '\n'.join(revised_lines)
+
+def _migrate_env_targets(env_text,env,local):
+    from backup_targets import SENTINEL
+    from manager import format_env_value
+    raw_pairs=[]
+    for index in range(20):
+        suffix='' if index==0 else '_'+str(index)
+        rname=env.get('RCLONE_REMOTE_NAME'+suffix)
+        if not rname:break
+        rdir=env.get('RCLONE_REMOTE_DIR'+suffix,'')
+        raw_pairs.append((rname,rdir))
+    if not raw_pairs or any(rname==SENTINEL for rname,_ in raw_pairs):
+        return None
+    migrated=[]
+    seen=set()
+    for rname,rdir in raw_pairs:
+        new_dir=retained_directory(rdir) if rname in local else rdir
+        key=(rname,new_dir)
+        if key in seen:continue
+        seen.add(key);migrated.append(key)
+    if migrated==raw_pairs:return None
+    raw_lines=env_text.split('\n')
+    if raw_lines and raw_lines[-1]=='':raw_lines.pop()
+    lines=[line.rstrip('\r') for line in raw_lines if not re.fullmatch(r'RCLONE_REMOTE_(NAME|DIR)(_[0-9]+)?',line.rstrip('\r').split('=',1)[0])]
+    for index,(rname,rdir) in enumerate(migrated):
+        suffix='' if index==0 else '_'+str(index)
+        lines.append('RCLONE_REMOTE_NAME'+suffix+'='+format_env_value(rname))
+        lines.append('RCLONE_REMOTE_DIR'+suffix+'='+format_env_value(rdir))
+    return '\n'.join(lines)+'\n'
+
 def prepare_storage(manager):
-    from manager import read_vars,update_vars,write_private
+    from manager import read_vars,write_private
     _,folder=manager.paths();compose=folder/'docker-compose.yml'
     if not compose.exists():return
     original=compose.read_text()
-    # Only change a short volume's container destination, preserving source paths and other settings.
-    revised=re.sub(r'(?<=:)/bitwarden/backup(?=[:\"\x27\s]|$)',STORE,original)
-    if WORK in revised:
-        raise ValueError('备份使用了自定义临时目录挂载，请将持久目录改挂载到 /vwp/backups，再重启并应用备份服务。')
+    # Only change a short volume's container destination, preserving source paths, comments and other settings.
+    revised=_rewrite_compose_mounts(original)
     env_file=folder/'backup.env';meta_file=folder/'panel-targets.json'
     parser=configparser.ConfigParser(interpolation=None)
     try:parser.read(folder/'vw-backup-config/rclone/rclone.conf')
     except (configparser.Error,UnicodeDecodeError):raise ValueError('rclone.conf 格式损坏，请检查配置文件。') from None
     local={name for name in parser.sections() if parser[name].get('type','').lower()=='local'}
-    env=read_vars(env_file);changes={}
-    for index in range(20):
-        suffix='' if index==0 else '_'+str(index)
-        if env.get('RCLONE_REMOTE_NAME'+suffix) in local:
-            key='RCLONE_REMOTE_DIR'+suffix;old=env.get(key,'');new=retained_directory(old)
-            if old!=new:changes[key]=new
-    meta=None
+    env_original=env_file.read_text() if env_file.exists() else ''
+    env_revised=_migrate_env_targets(env_original,read_vars(env_file),local) if env_file.exists() else None
+    meta=None;meta_changed=False
     if meta_file.exists():
-        meta=json.loads(meta_file.read_text())
-        for row in meta.get('targets',[])+meta.get('active',[]):
-            if row.get('name') in local:row['directory']=retained_directory(row.get('directory',''))
+        try:loaded=json.loads(meta_file.read_text())
+        except (OSError,ValueError):loaded=None
+        if isinstance(loaded,dict):
+            meta=loaded
+            if isinstance(meta.get('targets'),list):
+                dedup_targets=[];seen_targets={}
+                for row in meta['targets']:
+                    if not isinstance(row,dict):
+                        dedup_targets.append(row);continue
+                    updated_row=dict(row);rname=updated_row.get('name');rdir=updated_row.get('directory')
+                    if rname in local and isinstance(rdir,str):
+                        new_dir=retained_directory(rdir)
+                        if new_dir!=rdir:updated_row['directory']=new_dir;meta_changed=True
+                    if isinstance(rname,str) and isinstance(updated_row.get('directory'),str):
+                        key=(rname,updated_row['directory'])
+                        if key in seen_targets:
+                            meta_changed=True
+                            prev=dedup_targets[seen_targets[key]]
+                            if updated_row.get('enabled') is True and not prev.get('enabled'):
+                                dedup_targets[seen_targets[key]]=dict(prev,enabled=True)
+                            continue
+                        seen_targets[key]=len(dedup_targets)
+                    dedup_targets.append(updated_row)
+                meta['targets']=dedup_targets
+            if isinstance(meta.get('active'),list):
+                dedup_active=[];seen_active=set()
+                for row in meta['active']:
+                    if not isinstance(row,dict):
+                        dedup_active.append(row);continue
+                    updated_row=dict(row);rname=updated_row.get('name');rdir=updated_row.get('directory')
+                    if rname in local and isinstance(rdir,str):
+                        new_dir=retained_directory(rdir)
+                        if new_dir!=rdir:updated_row['directory']=new_dir;meta_changed=True
+                    if isinstance(rname,str) and isinstance(updated_row.get('directory'),str):
+                        key=(rname,updated_row['directory'])
+                        if key in seen_active:meta_changed=True;continue
+                        seen_active.add(key)
+                    dedup_active.append(updated_row)
+                meta['active']=dedup_active
+    if revised==original and env_revised is None and not meta_changed:
+        return
     paths=[compose,env_file,meta_file];snapshots={p:p.read_bytes() if p.exists() else None for p in paths}
     try:
         if revised!=original:
             write_private(compose.with_name('docker-compose.yml.panel-backup'),original)
             write_private(compose,revised)
-        if changes:update_vars(env_file,changes)
-        if meta is not None:write_private(meta_file,json.dumps(meta,ensure_ascii=False)+'\n')
+        if env_revised is not None:
+            write_private(env_file.with_name('backup.env.panel-backup'),env_original)
+            write_private(env_file,env_revised)
+        if meta is not None and meta_changed:
+            write_private(meta_file,json.dumps(meta,ensure_ascii=False)+'\n')
     except Exception:
         for path,old in snapshots.items():
             if old is None:path.unlink(missing_ok=True)
@@ -62,6 +147,8 @@ def run_now(manager):
     if any(isinstance(row,dict) and (row.get('Destination')==WORK or str(row.get('Destination','')).startswith(WORK+'/')) for row in mounts):
         raise ValueError('备份服务仍将本机文件挂载在临时清理目录。请到备份设置点击“重启并应用”修复后再备份；已有文件保留。')
     targets=active_from_env(env)
+    if not targets:
+        raise ValueError('备份容器尚未加载启用中的目标，请先重启/应用备份配置后再立即备份。')
     parser=configparser.ConfigParser(interpolation=None)
     try:parser.read(folder/'vw-backup-config/rclone/rclone.conf')
     except (configparser.Error,UnicodeDecodeError):raise ValueError('rclone.conf 格式损坏，请检查配置文件。') from None

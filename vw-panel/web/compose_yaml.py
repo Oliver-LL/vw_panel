@@ -4,10 +4,15 @@ import math
 import re
 
 
+_YAML_UNSAFE_CTRL = re.compile(r'[\x7f-\x9f\u2028\u2029]')
+
+
 def scalar(value):
     if value is None:return 'null'
     if isinstance(value,bool):return 'true' if value else 'false'
-    if isinstance(value,str):return json.dumps(value,ensure_ascii=False)
+    if isinstance(value,str):
+        encoded = json.dumps(value,ensure_ascii=False)
+        return _YAML_UNSAFE_CTRL.sub(lambda m: '\\u%04x' % ord(m.group(0)), encoded)
     if isinstance(value,(int,float)) and (not isinstance(value,float) or math.isfinite(value)):return str(value)
     raise TypeError('Unsupported Compose value: '+type(value).__name__)
 

@@ -652,6 +652,7 @@ code {
 .primary {
   background: var(--accent);
   color: var(--accent-ink);
+  border: 1px solid transparent;
   box-shadow: 0 6px 20px -4px var(--accent-glow), inset 0 1px 0 rgba(255, 255, 255, 0.25);
 }
 
@@ -2205,6 +2206,15 @@ html[data-theme="titanium"] .vault-orb.is-stopped {
   to { transform: rotate(360deg); }
 }
 
+section[data-view][hidden] * {
+  animation-play-state: paused;
+}
+
+html:has(dialog[open]) .vault-orb,
+html:has(dialog[open]) .vault-orb * {
+  animation-play-state: paused;
+}
+
 .vault-hero-copy {
   min-width: 0;
   flex: 1;
@@ -3349,6 +3359,10 @@ html[data-theme="icloud-light"] .action-dialog {
 
 .glass-select-menu.is-above {
   animation-name: glassMenuInAbove;
+}
+
+.glass-select-menu.is-live-updated {
+  animation: none;
 }
 
 @keyframes glassMenuIn {

@@ -80,7 +80,12 @@ command -v flock >/dev/null || { echo '缺少 flock，请先安装 util-linux。
 mkdir -p /opt/vw-panel/releases /var/lib/vw-panel
 chmod 700 /var/lib/vw-panel
 exec 8>/var/lib/vw-panel/install.lock
-flock -n 8 || { echo '另一个安装器正在运行。'; exit 1; }
+if ! flock -n 8; then
+    if [[ "${1:-}" != --upgrade || ( "${VW_PANEL_INSTALL_LOCK_HELD:-0}" != 1 && "${VW_PANEL_UPDATER_LOCKED:-0}" != 1 ) ]]; then
+        echo '另一个安装器正在运行。'
+        exit 1
+    fi
+fi
 exec 7>/var/lib/vw-panel/operation.lock
 flock -n 7 || { echo '有网页任务正在执行，请完成后再升级。'; exit 1; }
 if [[ "${1:-}" != --upgrade && -f /opt/vw-panel/current/web/updater.py ]]; then
@@ -124,8 +129,24 @@ fi
 stage="$(mktemp -d /opt/vw-panel/releases/.stage.XXXXXXXX)"
 archive="$(mktemp)"
 bootstrap_secret="$(mktemp /var/lib/vw-panel/.bootstrap.XXXXXXXX)"
+unit_backup=''
+install_complete=false
+had_credentials=true
+had_panel_json=true
 chmod 600 "$bootstrap_secret"
-trap 'rm -f "$archive" "$bootstrap_secret"; if [[ -n "${stage:-}" && -d "$stage" ]]; then rm -rf -- "$stage"; fi' EXIT
+cleanup_on_exit() {
+    rm -f "${archive:-}" "${bootstrap_secret:-}" "${unit_backup:-}"
+    if [[ -n "${stage:-}" && -d "$stage" ]]; then rm -rf -- "$stage"; fi
+    if [[ "${install_complete:-false}" != true ]]; then
+        if [[ "${had_credentials:-true}" != true && -f /var/lib/vw-panel/credentials.json ]]; then
+            rm -f /var/lib/vw-panel/credentials.json
+        fi
+        if [[ "${had_panel_json:-true}" != true && -f /var/lib/vw-panel/panel.json ]]; then
+            rm -f /var/lib/vw-panel/panel.json
+        fi
+    fi
+}
+trap cleanup_on_exit EXIT
 extract_payload "$stage" "$archive"
 chmod -R go-w "$stage"
 had_credentials=false
@@ -161,6 +182,11 @@ rm -f /opt/vw-panel/.current-new
 ln -sfn "$release" /opt/vw-panel/.current-new
 mv -Tf /opt/vw-panel/.current-new /opt/vw-panel/current
 python_path="$(command -v python3)"
+if [[ -f /etc/systemd/system/vw-panel.service ]]; then
+    unit_backup="$(mktemp)"
+    chmod 600 "$unit_backup"
+    cp -p /etc/systemd/system/vw-panel.service "$unit_backup"
+fi
 cat > /etc/systemd/system/vw-panel.service <<EOF
 [Unit]
 Description=Vaultwarden Web Manager
@@ -181,31 +207,54 @@ TimeoutStopSec=30
 [Install]
 WantedBy=multi-user.target
 EOF
-systemctl daemon-reload
-systemctl enable vw-panel >/dev/null
-systemctl restart vw-panel
 healthy=false
-for attempt in {1..15}; do
-    if python3 - "$panel_port" <<'PY' 2>/dev/null
+started=true
+if ! systemctl daemon-reload; then
+    started=false
+elif ! systemctl enable vw-panel >/dev/null; then
+    started=false
+elif ! systemctl restart vw-panel; then
+    started=false
+fi
+if [[ "$started" == true ]]; then
+    for attempt in {1..15}; do
+        if python3 - "$panel_port" <<'PY' 2>/dev/null
 import sys,urllib.request
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 with opener.open('http://127.0.0.1:'+sys.argv[1]+'/',timeout=1) as r:
     assert r.status==200 and b'Vaultwarden' in r.read()
 PY
-    then healthy=true; break; fi
-    sleep 1
-done
+        then healthy=true; break; fi
+        sleep 1
+    done
+fi
 if [[ "$healthy" != true ]]; then
     echo '面板启动检查失败，请执行 journalctl -u vw-panel -n 80 查看原因。'
     if [[ -n "$previous" && -d "$previous" ]]; then
         rm -f /opt/vw-panel/.current-rollback
         ln -sfn "$previous" /opt/vw-panel/.current-rollback
         mv -Tf /opt/vw-panel/.current-rollback /opt/vw-panel/current
+        if [[ -n "$unit_backup" && -f "$unit_backup" ]]; then
+            cp -f "$unit_backup" /etc/systemd/system/vw-panel.service || true
+            systemctl daemon-reload || true
+        fi
         systemctl restart vw-panel || true
+        if [[ -n "$release" && "$release" != "$previous" && -d "$release" ]]; then
+            rm -rf -- "$release" || true
+        fi
         echo '已切回上一版本程序文件。'
     else
         systemctl stop vw-panel 2>/dev/null || true
         rm -f /opt/vw-panel/current
+        if [[ -n "$unit_backup" && -f "$unit_backup" ]]; then
+            cp -f "$unit_backup" /etc/systemd/system/vw-panel.service || true
+        else
+            rm -f /etc/systemd/system/vw-panel.service
+        fi
+        systemctl daemon-reload 2>/dev/null || true
+        if [[ -n "$release" && -d "$release" ]]; then
+            rm -rf -- "$release" || true
+        fi
         if [[ "$had_credentials" != true && -f /var/lib/vw-panel/credentials.json ]]; then
             rm -f /var/lib/vw-panel/credentials.json
         fi
@@ -216,6 +265,7 @@ if [[ "$healthy" != true ]]; then
     fi
     exit 1
 fi
+install_complete=true
 if [[ -z "$previous" ]]; then
     python3 "$release/web/server.py" open-port --state-dir /var/lib/vw-panel ||
         echo "本机防火墙放行失败，请手动放行 TCP $panel_port。"

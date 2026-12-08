@@ -75,40 +75,49 @@ menu() {
         esac
     done
 }
+check_updater_busy() {
+    if [[ -f "$panel_root/current/web/updater.py" ]]; then
+        python3 "$panel_root/current/web/updater.py" busy --state-dir "$panel_state"
+    fi
+}
 case "${1:-menu}" in
     bash|password|port|domain|public|repair-proxy|uninstall|restart|stop|start)
         need_root
-        if [[ -f "$panel_root/current/web/updater.py" ]]; then
-            python3 "$panel_root/current/web/updater.py" busy --state-dir "$panel_state"
-        fi;;
+        check_updater_busy;;
 esac
 case "${1:-menu}" in
     menu) need_root; menu;;
     bash)
         need_root
+        exec 9>"$panel_state/operation.lock"; flock -n 9 || { echo '有任务正在执行，请结束后再操作。'; exit 1; }
+        check_updater_busy
         export HOME=/root
-        export VW_WEB_MODE=1 VW_PANEL_LOCK="$panel_state/operation.lock"
+        export VW_WEB_MODE=1
+        unset VW_PANEL_LOCK
         exec bash "$panel_root/current/vw_web.sh";;
     password)
         need_root
         exec 9>"$panel_state/operation.lock"; flock -n 9 || { echo '有任务正在执行，请结束后再修改。'; exit 1; }
+        check_updater_busy
         python3 "$panel_root/current/web/server.py" reset-password --state-dir "$panel_state"
         systemctl restart vw-panel;;
     port)
         need_root
         exec 9>"$panel_state/operation.lock"; flock -n 9 || { echo '有任务正在执行，请结束后再修改。'; exit 1; }
+        check_updater_busy
         python3 - "${2:-}" "$panel_state/panel.json" <<'PY'
-import json,socket,sys,os,secrets
+import ipaddress,json,socket,sys,os,secrets
 p=sys.argv[2]; c=json.load(open(p))
 if c.get('panel_route', {}).get('protected'):
     raise SystemExit('请先执行 sudo vwp public，再修改端口并重新配置域名。')
 try:
+    family=socket.AF_INET6 if ipaddress.ip_address(c['host']).version==6 else socket.AF_INET
     if sys.argv[1]:
         port=int(sys.argv[1]); assert 1024 <= port <= 65535
         if port != c['port']:
-            with socket.socket() as s:s.bind((c['host'],port))
+            with socket.socket(family) as s:s.bind((c['host'],port))
     else:
-        with socket.socket() as s:
+        with socket.socket(family) as s:
             s.bind((c['host'],0));port=s.getsockname()[1]
 except (ValueError,AssertionError,OSError):
     raise SystemExit('端口需在 1024～65535 之间且未被占用。')
@@ -124,6 +133,7 @@ PY
     domain)
         need_root; [[ -n "${2:-}" ]] || { echo '用法：sudo vwp domain https://面板域名'; exit 1; }
         exec 9>"$panel_state/operation.lock"; flock -n 9 || { echo '有任务正在执行，请结束后再修改。'; exit 1; }
+        check_updater_busy
         python3 "$panel_root/current/web/server.py" domain --state-dir "$panel_state" --origin "$2"
         systemctl restart vw-panel;;
     repair-proxy)
@@ -136,8 +146,20 @@ PY
     public)
         need_root
         exec 9>"$panel_state/operation.lock"; flock -n 9 || { echo '有任务正在执行，请结束后再操作。'; exit 1; }
-        python3 "$panel_root/current/web/server.py" public --state-dir "$panel_state"
-        systemctl restart vw-panel;;
+        check_updater_busy
+        before_cfg="$(python3 -c 'import hashlib,pathlib,sys;p=pathlib.Path(sys.argv[1]);print(hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "")' "$panel_state/panel.json" 2>/dev/null || true)"
+        public_rc=0
+        python3 "$panel_root/current/web/server.py" public --state-dir "$panel_state" || public_rc=$?
+        after_cfg="$(python3 -c 'import hashlib,pathlib,sys;p=pathlib.Path(sys.argv[1]);print(hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "")' "$panel_state/panel.json" 2>/dev/null || true)"
+        if [[ "$public_rc" -eq 0 ]]; then
+            systemctl restart vw-panel
+        elif [[ -n "$after_cfg" && "$after_cfg" != "$before_cfg" ]]; then
+            echo '面板配置已更新，正在重启面板以使解除限制生效；请检查上方防火墙提示并手动放行面板端口。'
+            systemctl restart vw-panel || true
+            exit "$public_rc"
+        else
+            exit "$public_rc"
+        fi;;
     uninstall)
         need_root
         echo '仅卸载网页面板：服务、程序与终端菜单。密码库、Caddy、备份和 Docker 均保留。'
@@ -146,6 +168,11 @@ PY
         read -r -p '是否同时删除面板密码和域名设置？[y/N]: ' purge
         exec 8>"$panel_state/install.lock"; flock -n 8 || { echo '安装器正在运行，请稍后操作。'; exit 1; }
         exec 9>"$panel_state/operation.lock"; flock -n 9 || { echo '网页任务正在运行，请结束后再卸载。'; exit 1; }
+        check_updater_busy
+        while IFS= read -r update_unit; do
+            [[ -n "$update_unit" ]] || continue
+            systemctl stop "$update_unit" 2>/dev/null || true
+        done < <(systemctl list-units --type=service --state=running,activating --no-legend --plain 'vw-panel-update-*.service' 2>/dev/null | awk '{print $1}')
         if [[ -f "$panel_root/current/web/panel_domain.py" ]]; then
             python3 "$panel_root/current/web/server.py" remove-port-rules --state-dir "$panel_state" || echo '清理防火墙规则失败，继续卸载面板。'
         fi
@@ -157,7 +184,19 @@ PY
         if [[ "$purge" == y || "$purge" == Y ]]; then rm -rf -- /var/lib/vw-panel; fi
         echo '网页面板已卸载。密码库和备份保留。';;
     check-update|update) need_root; python3 "$panel_root/current/web/updater.py" "${1/check-update/check}" --state-dir "$panel_state";;
-    restart|stop|start|status) need_root; systemctl "$1" vw-panel;;
+    restart|stop)
+        need_root
+        if [[ -n "${2:-}" && "${2:-}" != --force ]]; then
+            echo "用法：sudo vwp $1 [--force]"
+            exit 1
+        fi
+        if [[ "${2:-}" != --force ]]; then
+            exec 9>"$panel_state/operation.lock"
+            flock -n 9 || { echo '有网页任务正在执行（如恢复或部署），请结束后再操作；如需强制执行请加 --force。'; exit 1; }
+            check_updater_busy
+        fi
+        systemctl "$1" vw-panel;;
+    start|status) need_root; systemctl "$1" vw-panel;;
     logs) need_root; journalctl -u vw-panel -f;;
     info)
         need_root

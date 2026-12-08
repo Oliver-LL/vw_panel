@@ -18,6 +18,9 @@ class BackendRegressionFixesTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.manager = Manager(self.root / 'state', self.root / 'memory.conf')
+        port_patch = patch.object(self.manager, '_check_host_ext_port', return_value=None)
+        port_patch.start()
+        self.addCleanup(port_patch.stop)
         self.deploy = self.root / 'deployment'
         self.data = dict(
             DOMAIN='https://vault.example.com',
