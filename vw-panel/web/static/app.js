@@ -7,6 +7,20 @@
 
 const $ = id => document.getElementById(id);
 
+const THEME_STORAGE_KEY = 'vw-panel-theme';
+const PANEL_THEMES = {
+  'pro-dark': { short: '钛金属玻璃', full: 'Pro Dark · 钛金属液态玻璃' },
+  titanium: { short: '阳极氧化铝', full: 'Mac Studio · 阳极氧化铝' },
+};
+const OVERVIEW_PROXY_LABELS = {
+  caddy: 'Caddy',
+  npm: 'NPM',
+  nginx: 'Nginx',
+  docker_ext: '容器反代',
+  host_ext: '宿主机反代',
+};
+const SECURITY_RING_CIRCUMFERENCE = 150.8;
+
 const PAGE_NAMES = {
   overview: '运行概览',
   vault: '密码库配置',
@@ -222,6 +236,100 @@ function bindDialogBackdropClose(dialog, onClose) {
   });
 }
 
+function readSavedPanelTheme() {
+  try {
+    return localStorage.getItem(THEME_STORAGE_KEY) === 'titanium' ? 'titanium' : 'pro-dark';
+  } catch {
+    return 'pro-dark';
+  }
+}
+
+function applyPanelTheme(theme, { persist = true, notify = false } = {}) {
+  const next = theme === 'titanium' ? 'titanium' : 'pro-dark';
+  document.documentElement.dataset.theme = next;
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {}
+  }
+  const meta = PANEL_THEMES[next];
+  document.querySelectorAll('[data-theme-choice]').forEach(btn => {
+    btn.setAttribute('aria-checked', String(btn.dataset.themeChoice === next));
+  });
+  const quickLabel = $('theme-quick-label');
+  if (quickLabel) quickLabel.textContent = meta.short;
+  const quickBtn = $('theme-quick-toggle');
+  if (quickBtn) {
+    const other = next === 'titanium' ? PANEL_THEMES['pro-dark'].short : PANEL_THEMES.titanium.short;
+    const tip = '当前材质：' + meta.short + '，点击切换为' + other;
+    quickBtn.title = tip;
+    quickBtn.setAttribute('aria-label', tip);
+  }
+  if (notify && authPhase === 'authenticated') {
+    notice('已切换外观材质：' + meta.full, false, { kind: 'info' });
+  }
+}
+
+function initSpecularGlassGlare() {
+  if (!window.matchMedia?.('(hover: hover) and (prefers-reduced-motion: no-preference)').matches) return;
+  let frame = 0;
+  let pendingTile = null;
+  let pendingX = 0;
+  let pendingY = 0;
+  document.addEventListener(
+    'pointermove',
+    event => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const tile = target.closest('.glass-tile');
+      if (!tile) return;
+      pendingTile = tile;
+      pendingX = event.clientX;
+      pendingY = event.clientY;
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (!pendingTile || !pendingTile.isConnected) return;
+        const rect = pendingTile.getBoundingClientRect();
+        pendingTile.style.setProperty('--mx', (pendingX - rect.left).toFixed(1) + 'px');
+        pendingTile.style.setProperty('--my', (pendingY - rect.top).toFixed(1) + 'px');
+      });
+    },
+    { passive: true }
+  );
+}
+
+function createSvgNode(tag, attrs = {}) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+  return node;
+}
+
+function populatePasswordEyeIcons(button) {
+  const common = {
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.9',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  };
+  const eye = createSvgNode('svg', { ...common, class: 'icon-eye' });
+  eye.append(
+    createSvgNode('path', { d: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z' }),
+    createSvgNode('circle', { cx: '12', cy: '12', r: '3' })
+  );
+  const eyeOff = createSvgNode('svg', { ...common, class: 'icon-eye-off' });
+  eyeOff.append(
+    createSvgNode('path', { d: 'M9.88 9.88a3 3 0 1 0 4.24 4.24' }),
+    createSvgNode('path', { d: 'M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68' }),
+    createSvgNode('path', { d: 'M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61' }),
+    createSvgNode('line', { x1: '2', x2: '22', y1: '2', y2: '22' })
+  );
+  button.replaceChildren(eye, eyeOff);
+}
+
 function passwordInputs(scope = document) {
   if (!scope) return [];
   return Array.from(scope.querySelectorAll('input[type="password"],input[data-password-field]'));
@@ -235,7 +343,7 @@ function resetPasswordVisibility(scope = document) {
   for (const toggleBtn of scope.querySelectorAll('[data-toggle-password]')) {
     toggleBtn.setAttribute('aria-pressed', 'false');
     toggleBtn.setAttribute('aria-label', '显示密码');
-    toggleBtn.textContent = '👁';
+    if (!toggleBtn.querySelector('svg')) populatePasswordEyeIcons(toggleBtn);
     const target = $(toggleBtn.dataset.togglePassword);
     if (target && (scope === document || scope.contains(target))) target.type = 'password';
   }
@@ -282,6 +390,18 @@ async function copyTextValue(value, onDone) {
 }
 
 document.addEventListener('click', event => {
+  const themeChoice = event.target.closest('[data-theme-choice]');
+  if (themeChoice) {
+    applyPanelTheme(themeChoice.dataset.themeChoice, { persist: true, notify: true });
+    return;
+  }
+
+  if (event.target.closest('#theme-quick-toggle')) {
+    const current = document.documentElement.dataset.theme === 'titanium' ? 'titanium' : 'pro-dark';
+    applyPanelTheme(current === 'titanium' ? 'pro-dark' : 'titanium', { persist: true, notify: true });
+    return;
+  }
+
   const toggleBtn = event.target.closest('[data-toggle-password]');
   if (toggleBtn) {
     const input = $(toggleBtn.dataset.togglePassword);
@@ -291,7 +411,7 @@ document.addEventListener('click', event => {
     input.type = showing ? 'password' : 'text';
     toggleBtn.setAttribute('aria-pressed', String(!showing));
     toggleBtn.setAttribute('aria-label', showing ? '显示密码' : '隐藏密码');
-    toggleBtn.textContent = showing ? '👁' : '🙈';
+    if (!toggleBtn.querySelector('svg')) populatePasswordEyeIcons(toggleBtn);
     return;
   }
 
@@ -861,7 +981,7 @@ function route() {
   document.querySelectorAll('section[data-view]').forEach(v => (v.hidden = v.dataset.view !== page));
   document.querySelectorAll('[data-page]').forEach(v => v.classList.toggle('active', v.dataset.page === page));
   document.querySelectorAll('.nav-group').forEach(group => {
-    group.open = !!group.querySelector('[data-page="' + page + '"]');
+    if (group.querySelector('[data-page="' + page + '"]')) group.open = true;
   });
   for (const dialog of document.querySelectorAll('dialog.workspace-dialog[open]')) {
     const owner = dialog.querySelector('[data-owner-view]')?.dataset.ownerView;
@@ -1236,6 +1356,190 @@ function renderVaultAddresses() {
     else link.removeAttribute('href');
   }
   $('open-vault-admin').title = cfg?.admin_set ? '使用密码库管理口令登录' : '需先设置密码库管理口令';
+  const overviewCopy = $('overview-copy-vault');
+  if (overviewCopy) overviewCopy.hidden = !url;
+  for (const [id, value] of [
+    ['overview-open-vault', url?.href],
+    ['overview-open-admin', admin],
+  ]) {
+    const link = $(id);
+    if (!link) continue;
+    link.hidden = !value;
+    if (value) link.href = value;
+    else link.removeAttribute('href');
+  }
+  if ($('overview-open-admin')) {
+    $('overview-open-admin').title = cfg?.admin_set ? '使用密码库管理口令登录' : '需先设置密码库管理口令';
+  }
+}
+
+function syncOverviewAppleVisuals() {
+  const orb = $('overview-orb');
+  if (!orb) return;
+  const rawDomain = cfg?.core?.DOMAIN || '';
+  let parsedUrl = null;
+  try {
+    const candidate = new URL(rawDomain);
+    if (candidate.protocol === 'https:' && !candidate.username && !candidate.password) parsedUrl = candidate;
+  } catch {}
+
+  const containers = Array.isArray(environment?.containers) ? environment.containers : [];
+  const core = containers.find(row => row.Names === 'vaultwarden');
+  const backup = containers.find(row => row.Names === 'vaultwarden-backup');
+  const stateUnknown = !environment || environment.unknown || !environment.available;
+  const active = !stateUnknown && core?.State === 'running';
+  const stopped = !stateUnknown && !!core && !active;
+  const backupActive = !stateUnknown && backup?.State === 'running';
+
+  const orbState = active ? 'is-running' : stopped ? 'is-stopped' : 'is-idle';
+  orb.classList.remove('is-running', 'is-stopped', 'is-idle');
+  orb.classList.add(orbState);
+
+  const heroBadge = $('overview-hero-badge');
+  if (heroBadge) {
+    heroBadge.classList.remove('is-running', 'is-stopped', 'is-idle');
+    heroBadge.classList.add(orbState);
+    const label = heroBadge.querySelector('span');
+    if (label) {
+      label.textContent = active
+        ? '服务正常运行中'
+        : stopped
+        ? '服务已暂停'
+        : stateUnknown
+        ? environment?.docker_installed === false
+          ? 'Docker 未就绪'
+          : '等待读取状态'
+        : cfg?.configured
+        ? '配置已就绪 · 待部署'
+        : '尚未部署';
+    }
+  }
+
+  const heroDomain = $('overview-hero-domain');
+  if (heroDomain) {
+    heroDomain.textContent = parsedUrl ? parsedUrl.host : rawDomain || (cfg ? '尚未配置密码库域名' : '读取中…');
+  }
+
+  const heroMeta = $('overview-hero-meta');
+  if (heroMeta) {
+    if (active) {
+      const parts = [core.Status || '运行中'];
+      if (cfg?.directory) parts.push(cfg.directory);
+      heroMeta.textContent = parts.join(' · ');
+    } else if (stopped) {
+      heroMeta.textContent = (core.Status || '容器已停止') + ' · 可随时一键恢复运行';
+    } else if (stateUnknown && environment?.message) {
+      heroMeta.textContent = environment.message;
+    } else if (cfg?.configured) {
+      heroMeta.textContent = cfg.admin_set ? '已完成基本配置与管理口令，可前往部署' : '已保存基本配置，请补充管理口令后部署';
+    } else {
+      heroMeta.textContent = '在「密码库配置」填写域名与反代方式后即可一键启动';
+    }
+  }
+
+  const subtitle = $('overview-subtitle');
+  if (subtitle && cfg && environment) {
+    subtitle.textContent = active
+      ? backupActive
+        ? '主服务与自动备份均正常运行中，数据持续受保护。'
+        : '主服务正常运行中，建议启用自动备份保障数据安全。'
+      : stopped
+      ? '密码库服务当前已暂停，已有配置与本地数据保持完整。'
+      : '实时查看密码库运行状态、安全防护与备份归档。';
+  }
+
+  const proxyModeEl = $('overview-proxy-mode');
+  const proxyDetailEl = $('overview-proxy-detail');
+  if (proxyModeEl && proxyDetailEl) {
+    const mode = cfg?.mode || '';
+    proxyModeEl.textContent = cfg?.configured ? OVERVIEW_PROXY_LABELS[mode] || mode || '已配置' : '未配置';
+    if (!cfg?.configured) {
+      proxyDetailEl.textContent = '等待选择访问方式';
+    } else if (mode === 'host_ext') {
+      proxyDetailEl.textContent = cfg.port ? '127.0.0.1:' + cfg.port : '宿主机端口转发';
+    } else if (cfg.network) {
+      proxyDetailEl.textContent = '网络 ' + cfg.network;
+    } else {
+      proxyDetailEl.textContent = parsedUrl ? 'HTTPS 已配置' : '请确认 HTTPS 域名';
+    }
+  }
+
+  const adminStatusEl = $('overview-admin-status');
+  const adminDetailEl = $('overview-admin-detail');
+  if (adminStatusEl && adminDetailEl) {
+    const adminSet = !!cfg?.admin_set;
+    adminStatusEl.textContent = cfg ? (adminSet ? '已保护' : '未设置') : '—';
+    adminStatusEl.classList.toggle('good', adminSet);
+    adminStatusEl.classList.toggle('warn', !!cfg && !adminSet);
+    adminDetailEl.textContent = adminSet ? '离线 Argon2id 哈希' : '建议设置 /admin 口令';
+  }
+
+  const backupCronEl = $('overview-backup-cron');
+  if (backupCronEl) {
+    backupCronEl.textContent = cfg?.backup_configured && cfg.backup?.CRON ? cfg.backup.CRON : '未配置';
+  }
+
+  const signupEl = $('overview-signup-state');
+  if (signupEl) {
+    if (!cfg?.configured) {
+      signupEl.textContent = '未配置';
+    } else {
+      signupEl.textContent = cfg.core?.SIGNUPS_ALLOWED === 'false' ? '已关闭' : '允许注册';
+    }
+  }
+
+  const ringProgress = $('security-ring-progress');
+  const ringScore = $('security-ring-score');
+  const ringRatio = $('security-ring-ratio');
+  const ringLabel = $('security-ring-label');
+  const ringHint = $('security-ring-hint');
+  if (cfg && ringProgress && ringScore && ringRatio && ringLabel && ringHint) {
+    const panelHardened = Boolean(
+      settingsSnapshot?.protected ||
+        settingsSnapshot?.panel_route?.domain ||
+        (settingsSnapshot?.origins || []).some(origin => typeof origin === 'string' && origin.startsWith('https://'))
+    );
+    const checks = [
+      { ok: !!parsedUrl, missing: '配置 HTTPS 域名' },
+      { ok: !!cfg.admin_set, missing: '设置管理口令' },
+      { ok: cfg.configured && cfg.core?.SIGNUPS_ALLOWED === 'false', missing: '关闭公开注册' },
+      { ok: backupActive, missing: '启动自动备份' },
+      { ok: panelHardened, missing: '配置面板 HTTPS' },
+    ];
+    const passed = checks.filter(item => item.ok).length;
+    const total = checks.length;
+    const offset = SECURITY_RING_CIRCUMFERENCE * (1 - passed / total);
+    ringProgress.style.strokeDashoffset = offset.toFixed(1);
+    ringProgress.classList.toggle('is-good', passed >= 4);
+    ringProgress.classList.toggle('is-warn', passed <= 2);
+    ringScore.textContent = String(Math.round((passed / total) * 100));
+    ringRatio.textContent = passed + '/' + total;
+    ringLabel.textContent = passed === total ? '全部就绪' : passed >= 4 ? '防护良好' : passed >= 2 ? '建议加固' : '待完善';
+    const firstMissing = checks.find(item => !item.ok);
+    ringHint.textContent = firstMissing ? '下一步：' + firstMissing.missing : '5 项安全基线已全部达成';
+  }
+
+  const files = Array.isArray(cfg?.files) ? cfg.files : [];
+  let zipBytes = 0;
+  let sevenZBytes = 0;
+  let otherBytes = 0;
+  for (const file of files) {
+    const size = Math.max(0, Number(file?.size) || 0);
+    if (/\.7z$/i.test(file?.name || '')) sevenZBytes += size;
+    else if (/\.zip$/i.test(file?.name || '')) zipBytes += size;
+    else otherBytes += size;
+  }
+  const totalBytes = zipBytes + sevenZBytes + otherBytes;
+  if ($('overview-archive-count')) $('overview-archive-count').textContent = files.length + ' 份';
+  if ($('overview-archive-size')) $('overview-archive-size').textContent = formatSize(totalBytes);
+  if ($('overview-archive-zip')) {
+    const pct = totalBytes > 0 ? ((zipBytes + otherBytes) / totalBytes) * 100 : 0;
+    $('overview-archive-zip').style.width = pct.toFixed(1) + '%';
+  }
+  if ($('overview-archive-7z')) {
+    const pct = totalBytes > 0 ? (sevenZBytes / totalBytes) * 100 : 0;
+    $('overview-archive-7z').style.width = pct.toFixed(1) + '%';
+  }
 }
 
 async function loadConfig() {
@@ -1368,6 +1672,7 @@ function renderFiles(files) {
   const latest = files[0];
   $('latest-backup').textContent = latest ? new Date(latest.modified * 1000).toLocaleDateString('zh-CN') : '暂无归档';
   $('latest-detail').textContent = latest ? latest.name : '启用自动备份，保护你的数据';
+  syncOverviewAppleVisuals();
 }
 
 async function refreshStatus() {
@@ -3159,7 +3464,8 @@ function renderPresetFields(presetId, values = {}) {
         eye.className = 'password-toggle';
         eye.dataset.togglePassword = inputId;
         eye.setAttribute('aria-label', '显示密码');
-        eye.textContent = '👁';
+        eye.setAttribute('aria-pressed', 'false');
+        populatePasswordEyeIcons(eye);
         wrap.append(input, eye);
         controlNode = wrap;
       } else {
@@ -3559,10 +3865,18 @@ function positionStorageMenu(more) {
   const menu = more.querySelector('.storage-menu');
   menu.classList.remove('menu-above', 'menu-align-start');
   menu.style.maxHeight = '';
+  menu.style.transform = '';
   const trigger = more.querySelector('summary').getBoundingClientRect();
   if (menu.getBoundingClientRect().left < 12) menu.classList.add('menu-align-start');
-  const above = trigger.top - 12;
-  const below = innerHeight - trigger.bottom - 12;
+  const rect = menu.getBoundingClientRect();
+  if (rect.right > innerWidth - 8) {
+    const shift = rect.right - (innerWidth - 8);
+    menu.style.transform = 'translateX(' + -Math.ceil(Math.min(shift, Math.max(0, rect.left - 8))) + 'px)';
+  } else if (rect.left < 8) {
+    menu.style.transform = 'translateX(' + Math.ceil(8 - rect.left) + 'px)';
+  }
+  const above = trigger.top - 18;
+  const below = innerHeight - trigger.bottom - 18;
   const up = below < menu.scrollHeight && above > below;
   menu.classList.toggle('menu-above', up);
   menu.style.maxHeight = Math.max(48, up ? above : below) + 'px';
@@ -5215,6 +5529,7 @@ function renderPresentation() {
   }
 
   updateGroupSummaries();
+  syncOverviewAppleVisuals();
   if (panelUpdating) document.querySelectorAll('[data-task]').forEach(button => (button.disabled = true));
   if (presentationJob?.state === 'running') {
     $('task-description').textContent = ['deploy', 'upgrade', 'upgrade-backup', 'install-docker'].includes(presentationJob.action)
@@ -5400,8 +5715,16 @@ function positionVersionPopover() {
   let top = anchor.top - box.height - 10;
   if (top < 16) top = anchor.bottom + 10;
   top = Math.max(16, Math.min(top, innerHeight - box.height - 16));
-  popup.style.left = left + 'px';
-  popup.style.top = top + 'px';
+  const host = popup.closest('aside');
+  const hostStyle = host ? getComputedStyle(host) : null;
+  const hostClipsFixed =
+    hostStyle &&
+    ((hostStyle.backdropFilter && hostStyle.backdropFilter !== 'none') ||
+      (hostStyle.webkitBackdropFilter && hostStyle.webkitBackdropFilter !== 'none') ||
+      (hostStyle.transform && hostStyle.transform !== 'none'));
+  const origin = hostClipsFixed ? host.getBoundingClientRect() : { left: 0, top: 0 };
+  popup.style.left = left - origin.left + 'px';
+  popup.style.top = top - origin.top + 'px';
 }
 
 function setVersionPopover(open, focusBack = false) {
@@ -5517,6 +5840,20 @@ $('upgrade-panel').onclick = async () => {
 /* ==========================================================================
    13. Initialization & Event Delegation
    ========================================================================== */
+
+applyPanelTheme(readSavedPanelTheme(), { persist: false, notify: false });
+initSpecularGlassGlare();
+
+document.querySelector('.theme-grid')?.addEventListener('keydown', event => {
+  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+  const choices = Array.from(document.querySelectorAll('[data-theme-choice]'));
+  const idx = choices.indexOf(document.activeElement);
+  if (idx < 0 || choices.length < 2) return;
+  event.preventDefault();
+  const nextBtn = choices[(idx + (event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1) + choices.length) % choices.length];
+  nextBtn.focus();
+  applyPanelTheme(nextBtn.dataset.themeChoice, { persist: true, notify: true });
+});
 
 document.querySelectorAll('input[type="password"]').forEach(input => {
   input.dataset.passwordField = 'true';
