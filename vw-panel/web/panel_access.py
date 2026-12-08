@@ -61,7 +61,13 @@ def change(rule, adding):
             # dedicated nftables restriction still blocks external traffic.
             if 'on' not in rule and re.search(r'^\[\s*\d+\]\s+'+re.escape(rule[-1])+r'/tcp(?: \(v6\))?\s+ALLOW IN\s+Anywhere(?: \(v6\))?(?:\s+#.*)?$', status, re.M):
                 return
-            checked('ufw', 'insert', '1', 'allow', *rule[1:], 'comment', marker)
+            result = run('ufw', 'insert', '1', 'allow', *rule[1:], 'comment', marker)
+            if result.returncode:
+                combined = (result.stdout or '') + (result.stderr or '')
+                if 'invalid position' in combined.lower():
+                    checked('ufw', 'allow', *rule[1:], 'comment', marker)
+                else:
+                    raise ValueError('无法更新本机防火墙中的面板端口规则。')
         elif not adding:
             for index in reversed(indexes):
                 checked('ufw', '--force', 'delete', index)

@@ -83,6 +83,9 @@ exec 8>/var/lib/vw-panel/install.lock
 flock -n 8 || { echo '另一个安装器正在运行。'; exit 1; }
 exec 7>/var/lib/vw-panel/operation.lock
 flock -n 7 || { echo '有网页任务正在执行，请完成后再升级。'; exit 1; }
+if [[ "${1:-}" != --upgrade && -f /opt/vw-panel/current/web/updater.py ]]; then
+    python3 /opt/vw-panel/current/web/updater.py busy --state-dir /var/lib/vw-panel
+fi
 if [[ -f /opt/vw-panel/current/version.json ]]; then
     installed_edition="$(python3 -c 'import json;print(json.load(open("/opt/vw-panel/current/version.json")).get("edition","full"))' 2>/dev/null || echo full)"
     if [[ "$installed_edition" != "$edition" ]]; then
@@ -125,9 +128,28 @@ chmod 600 "$bootstrap_secret"
 trap 'rm -f "$archive" "$bootstrap_secret"; if [[ -n "${stage:-}" && -d "$stage" ]]; then rm -rf -- "$stage"; fi' EXIT
 extract_payload "$stage" "$archive"
 chmod -R go-w "$stage"
-if [[ ! -f /var/lib/vw-panel/credentials.json ]]; then
+had_credentials=false
+[[ -f /var/lib/vw-panel/credentials.json ]] && had_credentials=true
+had_panel_json=false
+[[ -f /var/lib/vw-panel/panel.json ]] && had_panel_json=true
+if [[ ! -f /var/lib/vw-panel/panel.json || ! -f /var/lib/vw-panel/credentials.json ]]; then
     # getpass reads /dev/tty; works when installer is launched with process substitution.
-    until python3 "$stage/web/server.py" configure --state-dir /var/lib/vw-panel --port "$panel_port" --host 0.0.0.0 --bootstrap-secret-file "$bootstrap_secret"; do
+    config_attempts=0
+    while true; do
+        config_rc=0
+        python3 "$stage/web/server.py" configure --state-dir /var/lib/vw-panel --port "$panel_port" --host 0.0.0.0 --bootstrap-secret-file "$bootstrap_secret" || config_rc=$?
+        if [[ "$config_rc" -eq 0 ]]; then
+            break
+        fi
+        if [[ "$config_rc" -ge 128 ]]; then
+            echo '初始化已中断。'
+            exit "$config_rc"
+        fi
+        config_attempts=$((config_attempts + 1))
+        if [[ "$config_attempts" -ge 5 ]]; then
+            echo '管理员密码设置失败次数过多或输入已结束，已中止安装。'
+            exit 1
+        fi
         echo '请重新设置管理员密码。'
     done
 fi
@@ -135,7 +157,8 @@ release="/opt/vw-panel/releases/$(date -u +%Y%m%dT%H%M%SZ)-$$"
 mv "$stage" "$release"
 stage=''
 previous="$(readlink /opt/vw-panel/current 2>/dev/null || true)"
-ln -s "$release" /opt/vw-panel/.current-new
+rm -f /opt/vw-panel/.current-new
+ln -sfn "$release" /opt/vw-panel/.current-new
 mv -Tf /opt/vw-panel/.current-new /opt/vw-panel/current
 python_path="$(command -v python3)"
 cat > /etc/systemd/system/vw-panel.service <<EOF
@@ -165,7 +188,8 @@ healthy=false
 for attempt in {1..15}; do
     if python3 - "$panel_port" <<'PY' 2>/dev/null
 import sys,urllib.request
-with urllib.request.urlopen('http://127.0.0.1:'+sys.argv[1]+'/',timeout=1) as r:
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open('http://127.0.0.1:'+sys.argv[1]+'/',timeout=1) as r:
     assert r.status==200 and b'Vaultwarden' in r.read()
 PY
     then healthy=true; break; fi
@@ -174,10 +198,21 @@ done
 if [[ "$healthy" != true ]]; then
     echo '面板启动检查失败，请执行 journalctl -u vw-panel -n 80 查看原因。'
     if [[ -n "$previous" && -d "$previous" ]]; then
-        ln -s "$previous" /opt/vw-panel/.current-rollback
+        rm -f /opt/vw-panel/.current-rollback
+        ln -sfn "$previous" /opt/vw-panel/.current-rollback
         mv -Tf /opt/vw-panel/.current-rollback /opt/vw-panel/current
         systemctl restart vw-panel || true
         echo '已切回上一版本程序文件。'
+    else
+        systemctl stop vw-panel 2>/dev/null || true
+        rm -f /opt/vw-panel/current
+        if [[ "$had_credentials" != true && -f /var/lib/vw-panel/credentials.json ]]; then
+            rm -f /var/lib/vw-panel/credentials.json
+        fi
+        if [[ "$had_panel_json" != true && -f /var/lib/vw-panel/panel.json ]]; then
+            rm -f /var/lib/vw-panel/panel.json
+        fi
+        echo '已清理本次首次安装未完成的初始化状态，重试时将重新配置并放行端口。'
     fi
     exit 1
 fi
@@ -190,7 +225,7 @@ install -m 755 "$release/panel-cli.sh" /usr/local/bin/vwp
 if [[ -f /usr/local/bin/vw-panel ]] && grep -Eq 'panel_root=/opt/vw-panel|/opt/vw-panel/current/web/server.py' /usr/local/bin/vw-panel; then
     rm -f /usr/local/bin/vw-panel
 fi
-local_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+local_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
 echo
 echo '================ 安装完成 ================'
 python3 - "$local_ip" <<'PYINFO'

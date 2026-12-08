@@ -3,6 +3,7 @@
 import argparse
 import codecs
 import collections
+import contextlib
 import fcntl
 import getpass
 import hashlib
@@ -41,6 +42,10 @@ ACTIONS = {str(i) for i in range(1, 19)}
 PROMPT = '请选择操作 [1-18, q]: '
 LIMIT = 512 * 1024
 TTL = 12 * 3600
+
+
+class RateLimitError(ValueError):
+    """Raised when login rate limit is exceeded for a client IP."""
 
 
 def digest(password, salt):
@@ -87,6 +92,7 @@ class Terminal:
         self.lock = threading.RLock()
         self.process = None
         self.fd = None
+        self.reader = None
         self.text = ''
         self.base = 0
         self.generation = secrets.token_hex(8)
@@ -116,7 +122,9 @@ class Terminal:
             self.fd, self.process = master, proc
             self.text, self.base, self.pending, self.exit_code = '', 0, action, None
             self.generation = secrets.token_hex(8)
-            threading.Thread(target=self._reader, args=(master, proc), daemon=True).start()
+            reader = threading.Thread(target=self._reader, args=(master, proc), daemon=True)
+            self.reader = reader
+            reader.start()
 
     def _reader(self, fd, proc):
         decoder = codecs.getincrementaldecoder('utf-8')('replace')
@@ -144,8 +152,12 @@ class Terminal:
         finally:
             code = proc.wait()
             with self.lock:
-                os.close(fd)
-                self.fd = None
+                if self.fd == fd:
+                    self.fd = None
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
                 self.exit_code = code
 
     def state(self, cursor=0, generation=''):
@@ -173,15 +185,24 @@ class Terminal:
     def stop(self):
         with self.lock:
             proc = self.process
+            reader = self.reader
         if proc and proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=5)
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
             except ProcessLookupError:
                 pass
+        if reader and reader.is_alive() and reader is not threading.current_thread():
+            reader.join(timeout=2)
 
 
 class Application:
@@ -229,13 +250,17 @@ class Application:
         with self.lock:
             attempts = [t for t in self.attempts.get(address, []) if now - t < 300]
             if len(attempts) >= 5:
-                raise ValueError('尝试次数过多，请 5 分钟后重试。')
+                raise RateLimitError('尝试次数过多，请 5 分钟后重试。')
             self.attempts[address] = attempts
             self.attempts.move_to_end(address)
             if len(self.attempts) > 1024:
                 self.attempts.popitem(last=False)
-            credentials = json.loads((self.state_dir / 'credentials.json').read_text())
-            if not hmac.compare_digest(digest(password, credentials['salt']), credentials['hash']):
+            try:
+                credentials = json.loads((self.state_dir / 'credentials.json').read_text())
+                salt, expected_hash = credentials['salt'], credentials['hash']
+            except (OSError, ValueError, KeyError, TypeError):
+                raise ValueError('管理员凭据不可读取，请检查配置后重试。') from None
+            if not hmac.compare_digest(digest(password, salt), expected_hash):
                 attempts.append(now)
                 return None
             self.attempts.pop(address, None)
@@ -331,12 +356,24 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
+    @contextlib.contextmanager
+    def try_operation_lock(self, timeout=0):
+        acquired = self.app.operation_lock.acquire(blocking=False) if timeout <= 0 else self.app.operation_lock.acquire(timeout=timeout)
+        if not acquired:
+            raise ValueError('已有操作正在执行，请稍后再试。')
+        try:
+            yield
+        finally:
+            self.app.operation_lock.release()
+
     def client_ip(self):
         peer = self.client_address[0]
         trusted = {'127.0.0.1', '::1'}
-        gateway = self.app.config.get('panel_route', {}).get('gateway')
-        if gateway:
-            trusted.add(gateway)
+        route = self.app.config.get('panel_route', {})
+        for key in ('source_ip', 'gateway'):
+            value = route.get(key)
+            if isinstance(value, str) and value:
+                trusted.add(value)
         if peer in trusted:
             forwarded = self.headers.get('X-Forwarded-For', '')
             if forwarded:
@@ -408,7 +445,10 @@ class Handler(BaseHTTPRequestHandler):
         if path in assets:
             name, mime = assets[path]
             return self.reply(200, (ROOT / 'static' / name).read_bytes(), mime)
-        auth = self.app.auth(self.headers.get('Cookie'))
+        try:
+            auth = self.app.auth(self.headers.get('Cookie'))
+        except (ValueError, OSError) as error:
+            return self.reply(500, {'error': str(error) if isinstance(error, ValueError) else '登录状态校验失败，请检查面板状态目录权限。'})
         if not auth:
             return self.reply(401, {'error': '请先登录。'})
         if path == '/api/session':
@@ -450,20 +490,34 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/backups/download':
             try:
-                query=parse_qs(urlsplit(self.path).query)
-                file=self.app.manager.archive_path(query.get('file',[''])[0])
-                with file.open('rb') as source:
+                query = parse_qs(urlsplit(self.path).query)
+                file = self.app.manager.archive_path(query.get('file', [''])[0])
+                source = file.open('rb')
+            except (ValueError, OSError):
+                return self.reply(404, {'error': '备份文件不可读取。'})
+            try:
+                size = os.fstat(source.fileno()).st_size
+            except OSError:
+                source.close()
+                return self.reply(404, {'error': '备份文件不可读取。'})
+            try:
+                with source:
+                    try:
+                        self.connection.settimeout(300)
+                    except OSError:
+                        pass
                     self.send_response(200)
-                    self.send_header('Content-Type','application/octet-stream')
-                    self.send_header('Content-Length',str(file.stat().st_size))
-                    self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(file.name))
-                    self.send_header('Cache-Control','no-store')
-                    self.send_header('X-Content-Type-Options','nosniff')
+                    self.send_header('Content-Type', 'application/octet-stream')
+                    self.send_header('Content-Length', str(size))
+                    self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + quote(file.name))
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('X-Content-Type-Options', 'nosniff')
                     self.end_headers()
-                    if self.command!='HEAD':shutil.copyfileobj(source,self.wfile)
-                return
-            except (ValueError,OSError):
-                return self.reply(404,{'error':'备份文件不可读取。'})
+                    if self.command != 'HEAD':
+                        shutil.copyfileobj(source, self.wfile)
+            except (OSError, TimeoutError):
+                pass
+            return
         if path == '/api/updates':
             try:
                 force=parse_qs(urlsplit(self.path).query).get('force',['0'])[0]=='1'
@@ -506,18 +560,27 @@ class Handler(BaseHTTPRequestHandler):
         if not self.app.allowed_origin(canonical_origin) or origin_netloc != normalize_host(self.headers.get('Host', ''), origin_scheme):
             return self.reply(403, {'error': '请求来源不匹配。请使用面板 IP 地址或已配置的域名。'})
         if urlsplit(self.path).path=='/api/backup/upload':
-            auth=self.app.auth(self.headers.get('Cookie'))
+            try:
+                auth=self.app.auth(self.headers.get('Cookie'))
+            except (ValueError,OSError) as error:
+                return self.reply(500,{'error':str(error) if isinstance(error,ValueError) else '登录状态校验失败，请检查面板状态目录权限。'})
             if not auth:return self.reply(401,{'error':'请先登录。'})
             if not hmac.compare_digest(self.headers.get('X-CSRF-Token',''),auth[1]):
                 return self.reply(403,{'error':'请求校验失败。'})
             temporary=None
+            fd=None
             try:
-                size=int(self.headers.get('Content-Length','0'))
+                try:
+                    size=int(self.headers.get('Content-Length','0'))
+                except ValueError:
+                    return self.reply(400,{'error':'请求大小格式不正确。'})
                 if not 0<size<=2*1024**3:return self.reply(413,{'error':'备份文件大小须在 1 字节～2 GiB。'})
                 name=parse_qs(urlsplit(self.path).query).get('name',[''])[0]
-                if not name or Path(name).name!=name or any(ord(c)<32 for c in name) or not name.lower().endswith(('.zip','.7z')):
-                    raise ValueError('请选择 zip 或 7z 备份。')
-                with self.app.operation_lock, self.app.manager.exclusive():
+                if (not name or '\\' in name or '/' in name or Path(name).name!=name
+                        or name in ('.','..') or len(name.encode('utf-8'))>200
+                        or any(ord(c)<32 for c in name) or not name.lower().endswith(('.zip','.7z'))):
+                    raise ValueError('请选择有效的 zip 或 7z 备份文件（文件名不含路径且不超过 200 字节）。')
+                with self.try_operation_lock(), self.app.manager.exclusive():
                     if self.app.updates.busy():raise ValueError('面板正在升级，请完成后再上传。')
                     if self.app.terminal.state()['running']:raise ValueError('请先结束高级控制台。')
                     _,backup=self.app.manager.paths()
@@ -525,19 +588,35 @@ class Handler(BaseHTTPRequestHandler):
                     if shutil.disk_usage(folder).free<size+512*1024**2:raise ValueError('剩余空间不足，无法上传备份。')
                     target=folder/(secrets.token_hex(5)+'-'+name)
                     temporary=target.with_name(target.name+'.uploading')
-                    self.connection.settimeout(300)
                     fd=os.open(temporary,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
-                    with os.fdopen(fd,'wb') as output:
-                        remaining=size
-                        while remaining:
-                            chunk=self.rfile.read(min(1024*1024,remaining))
-                            if not chunk:raise ValueError('文件上传不完整。')
-                            output.write(chunk);remaining-=len(chunk)
+                stream=os.fdopen(fd,'wb')
+                fd=None
+                with stream:
+                    try:
+                        self.connection.settimeout(300)
+                    except OSError:
+                        pass
+                    remaining=size
+                    while remaining:
+                        chunk=self.rfile.read(min(1024*1024,remaining))
+                        if not chunk:raise ValueError('文件上传不完整。')
+                        stream.write(chunk);remaining-=len(chunk)
+                with self.try_operation_lock(timeout=2), self.app.manager.exclusive():
+                    if self.app.updates.busy():raise ValueError('面板正在升级，请完成后再上传。')
+                    if self.app.terminal.state()['running']:raise ValueError('请先结束高级控制台。')
                     os.replace(temporary,target)
+                    temporary=None
                 return self.reply(200,{'ok':True,'file':'uploaded/'+target.name})
-            except (ValueError,OSError,TimeoutError) as error:
+            except ValueError as error:
                 return self.reply(409,{'error':str(error)})
+            except TimeoutError:
+                return self.reply(409,{'error':'文件上传超时，请重试。'})
+            except OSError:
+                return self.reply(500,{'error':'保存上传文件失败，请检查磁盘空间与目录权限。'})
             finally:
+                if fd is not None:
+                    try:os.close(fd)
+                    except OSError:pass
                 if temporary:temporary.unlink(missing_ok=True)
         if self.headers.get_content_type() != 'application/json':
             return self.reply(415, {'error': '只接受 JSON 请求。'})
@@ -558,12 +637,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {'error': '密码格式错误。'})
             try:
                 auth = self.app.login(password, self.client_ip())
-            except ValueError as error:
+            except RateLimitError as error:
                 return self.reply(429, {'error': str(error)})
+            except (ValueError, OSError) as error:
+                return self.reply(500, {'error': str(error) if isinstance(error, ValueError) else '保存登录状态失败，请检查面板状态目录权限。'})
             if not auth:
                 return self.reply(401, {'error': '密码错误。'})
             return self.reply(200, {'csrf': auth[1]}, cookie=self.cookie(auth[0]))
-        auth = self.app.auth(self.headers.get('Cookie'))
+        try:
+            auth = self.app.auth(self.headers.get('Cookie'))
+        except (ValueError, OSError) as error:
+            return self.reply(500, {'error': str(error) if isinstance(error, ValueError) else '登录状态校验失败，请检查面板状态目录权限。'})
         if not auth:
             return self.reply(401, {'error': '请先登录。'})
         if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), auth[1]):
@@ -576,7 +660,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,cancel(self.app.manager,data.get('job_id')))
             if path == '/api/updates/start':
                 if data.get('confirmed') is not True:raise ValueError('请确认升级面板。')
-                with self.app.operation_lock:
+                with self.try_operation_lock():
                     if self.app.updates.busy():raise ValueError('面板正在升级，请等待完成。')
                     if self.app.terminal.state()['running'] or self.app.manager.task()['state']=='running':
                         raise ValueError('请先完成当前任务或结束高级控制台，再升级面板。')
@@ -592,7 +676,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/proxy/credentials':
                 return self.reply(200, self.app.manager.npm_credentials())
             if path in ('/api/domain/repair-check', '/api/domain/repair', '/api/domain/configure', '/api/domain/protect'):
-                with self.app.operation_lock:
+                with self.try_operation_lock():
                     if self.app.updates.busy():
                         raise ValueError('面板正在升级，请等待完成。')
                     if path.endswith('/repair-check'):
@@ -614,15 +698,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/domain':
                 if not isinstance(data.get('origin'), str):
                     raise ValueError('请输入域名访问地址。')
-                with self.app.operation_lock, self.app.manager.exclusive():
+                with self.try_operation_lock(), self.app.manager.exclusive():
                     return self.reply(200, {'origin': self.app.domain(data['origin'], manual=data.get('manual') is True)})
             if path == '/api/domain/remove':
                 if not isinstance(data.get('origin'), str):
                     raise ValueError('请指定要移除的域名。')
-                with self.app.operation_lock, self.app.manager.exclusive():
+                with self.try_operation_lock(), self.app.manager.exclusive():
                     return self.reply(200, {'origins': self.app.remove_domain(data['origin'], current_origin=canonical_origin)})
             if path.startswith('/api/config/') or path == '/api/task/start':
-                with self.app.operation_lock:
+                with self.try_operation_lock():
                     if self.app.updates.busy():raise ValueError('面板正在升级，请等待完成。')
                     if self.app.terminal.state()['running']:
                         raise ValueError('请先结束高级控制台，再使用表单或任务按钮。')
@@ -691,31 +775,67 @@ def main():
     if not config_path.exists() or not credentials.exists():
         raise SystemExit('请先运行安装器完成初始化。')
     app = Application(args.state_dir)
-    if args.command in ('open-port', 'remove-port-rules', 'public'):
+    if args.command == 'remove-port-rules':
+        errors = []
+        for step in (lambda: panel_access.sync(app.state_dir), panel_domain.firewall):
+            try:
+                step()
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                errors.append(error)
+        if errors:
+            raise SystemExit(str(errors[0]))
         try:
-            if args.command == 'remove-port-rules':
-                panel_access.sync(app.state_dir)
-                panel_domain.firewall()
-                config = dict(app.config)
-                config.pop('panel_route', None)
-                app.save_config(config)
-                return
-            if args.command == 'open-port' and app.config.get('panel_route', {}).get('protected'):
-                return
+            config = dict(app.config)
+            config.pop('panel_route', None)
+            app.save_config(config)
+        except OSError as error:
+            raise SystemExit(str(error))
+        return
+    if args.command == 'open-port':
+        if app.config.get('panel_route', {}).get('protected'):
+            return
+        try:
             opened = panel_access.sync(app.state_dir, app.config['port'])
-            if opened:
-                print('已在本机防火墙放行 TCP %s。' % app.config['port'])
-            else:
-                print('未发现启用的 UFW 或 firewalld。请确认其他防火墙及云安全组允许 TCP %s。' % app.config['port'])
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             raise SystemExit(str(error))
-        if args.command == 'open-port':
-            return
+        if opened:
+            print('已在本机防火墙放行 TCP %s。' % app.config['port'])
+        else:
+            print('未发现启用的 UFW 或 firewalld。请确认其他防火墙及云安全组允许 TCP %s。' % app.config['port'])
+        return
     if args.command == 'public':
-        panel_domain.firewall()
-        config = dict(app.config)
-        config.pop('panel_route', None)
-        app.save_config(config)
+        previous_route = dict(app.config.get('panel_route') or {})
+        opened = False
+        sync_error = None
+        fw_error = None
+        try:
+            opened = panel_access.sync(app.state_dir, app.config['port'])
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            sync_error = error
+        try:
+            panel_domain.firewall()
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            fw_error = error
+        if fw_error is not None:
+            if sync_error is None and previous_route.get('protected') and previous_route.get('gateway') and previous_route.get('interface'):
+                try:
+                    panel_access.sync(app.state_dir, previous_route['port'], previous_route['gateway'], previous_route['interface'])
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    pass
+            raise SystemExit(str(sync_error or fw_error))
+        try:
+            config = dict(app.config)
+            config.pop('panel_route', None)
+            app.save_config(config)
+        except OSError as error:
+            raise SystemExit(str(error))
+        if sync_error is not None:
+            print('已解除 nftables 直连端口限制，但本机防火墙放行规则更新失败。')
+            raise SystemExit(str(sync_error))
+        if opened:
+            print('已在本机防火墙放行 TCP %s。' % app.config['port'])
+        else:
+            print('未发现启用的 UFW 或 firewalld。请确认其他防火墙及云安全组允许 TCP %s。' % app.config['port'])
         print('面板直连端口限制已解除。')
         return
     if args.command == 'repair-proxy':
@@ -760,6 +880,11 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            import browser_oauth
+            browser_oauth.cancel(app.manager)
+        except Exception:
+            pass
         app.terminal.stop()
         httpd.server_close()
         lock.close()

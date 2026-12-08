@@ -1,5 +1,6 @@
 """Native configuration, diagnostics, remote setup, recovery and scoped removal."""
 import configparser
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from storage_presets import PRESETS, config_lines, normalize, public_presets, target_dir, verify_commands, verify_target
 
 EXTRA_TASKS = {'info': '访问信息与系统状态', 'doctor': '环境体检', 'backup-diagnose': '备份诊断',
@@ -26,10 +27,27 @@ BOOL_KEYS = ('ENABLE_WEBSOCKET', 'WEB_VAULT_ENABLED', 'EMERGENCY_ACCESS_ALLOWED'
 NUM_KEYS = ('ADMIN_RATELIMIT_MAX_BURST', 'ADMIN_RATELIMIT_SECONDS', 'ADMIN_SESSION_LIFETIME','LOGIN_RATELIMIT_MAX_BURST','LOGIN_RATELIMIT_SECONDS')
 
 
-def parser_for(path):
+def parser_for(path, strict=True):
     parser = configparser.ConfigParser(interpolation=None)
-    parser.read(path)
+    try:
+        parser.read(path)
+    except (configparser.Error, UnicodeDecodeError):
+        if not strict:
+            return configparser.ConfigParser(interpolation=None)
+        raise ValueError('rclone.conf 格式损坏，请检查配置文件。') from None
     return parser
+
+
+def remote_target(name, directory):
+    clean = '/' if directory == '/' else directory.rstrip('/')
+    if not clean and directory.startswith('/'):
+        clean = '/'
+    return name + ':' + clean
+
+
+def remote_child(name, directory, filename):
+    base = remote_target(name, directory)
+    return base + filename if base.endswith((':', '/')) else base + '/' + filename
 
 
 def safe_relative(name):
@@ -49,7 +67,7 @@ class OperationsMixin:
         app, backup = self.paths()
         preset_targets = self.preset_targets()
         env, bk = read_vars(app / 'vaultwarden.env'), read_vars(backup / 'backup.env')
-        remotes = parser_for(backup / 'vw-backup-config/rclone/rclone.conf')
+        remotes = parser_for(backup / 'vw-backup-config/rclone/rclone.conf', strict=False)
         from backup_targets import read as read_targets
         targets=read_targets(self)
         smtp = {}; smtp_flags = set()
@@ -70,11 +88,15 @@ class OperationsMixin:
         advanced={k:env.get(k,'') for k in BOOL_KEYS+NUM_KEYS+('TZ',)}
         advanced['ENABLE_WEBSOCKET']=env.get('ENABLE_WEBSOCKET',env.get('WEBSOCKET_ENABLED',''))
         smtp_security = 'ssl' if uri.scheme == 'smtps' else ('starttls' if ('smtp-use-starttls' in smtp_flags or not uri.hostname) else 'none')
+        try:
+            smtp_port = uri.port or 587
+        except ValueError:
+            smtp_port = 587
         return {'environment':public_environment(self,env,bk),'advanced':advanced,
             'push': {'enabled': env.get('PUSH_ENABLED') == 'true', 'id': env.get('PUSH_INSTALLATION_ID', ''),
                      'key_set': bool(env.get('PUSH_INSTALLATION_KEY'))},
             'notifications': {k: bk.get(k, '') for k in ('MAIL_SMTP_ENABLE', 'MAIL_TO', 'MAIL_WHEN_SUCCESS', 'MAIL_WHEN_FAILURE', 'MAIL_FORCE_THREAD')},
-            'notification_smtp': {'host': uri.hostname or '', 'port': uri.port or 587,
+            'notification_smtp': {'host': uri.hostname or '', 'port': smtp_port,
                 'security': smtp_security, 'user': smtp.get('smtp-auth-user', ''),
                 'from': smtp.get('from', ''), 'password_set': bool(smtp.get('smtp-auth-password'))},
             'remotes': [{'name': name, 'type': remotes[name].get('type', ''),
@@ -132,7 +154,7 @@ class OperationsMixin:
                 return
             to = text(data.get('MAIL_TO',''), '收件邮箱')
             sender = text(data.get('from',''), '发件邮箱')
-            if not all(re.fullmatch(r'[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+', v) for v in (to,sender)):
+            if not all(re.fullmatch(r'[^\s@<>"`\\;|&()]+@[^\s@<>"`\\;|&()]+\.[^\s@<>"`\\;|&()]+', v) for v in (to,sender)):
                 raise ValueError('请填写正确的收件与发件邮箱。')
             host = text(data.get('host',''), 'SMTP 主机')
             if not re.fullmatch(r'[A-Za-z0-9.-]+',host):
@@ -297,10 +319,10 @@ class OperationsMixin:
             raise ValueError('备份文件不存在或路径不正确。')
         return path
 
-    def rclone(self,command,secret=True,config_dir=None):
+    def rclone(self,command,secret=True,config_dir=None,extra_mounts=()):
         _,backup=self.paths()
         folder=config_dir or backup/'vw-backup-config'
-        return self._command(['docker','run','--rm','-v',str(folder)+':/config','--entrypoint','rclone',
+        return self._command(['docker','run','--rm','-v',str(folder)+':/config',*extra_mounts,'--entrypoint','rclone',
             'ttionya/vaultwarden-backup:latest',*command],secret=secret)
 
     def rc(self,path,data,folder):
@@ -351,7 +373,7 @@ class OperationsMixin:
         # Trial against a candidate config; surface a redacted rclone error instead of a generic failure.
         from environment import sensitive
         secrets=list(secrets)
-        for section in parser_for(config_file).values():
+        for section in parser_for(config_file, strict=False).values():
             secrets.extend(value for key,value in section.items() if sensitive(key.upper(),value) or key.lower()=='pass')
         extra_mounts=self.local_backup_mounts()
         if download_dir is not None:extra_mounts+=['-v',str(download_dir)+':/download']
@@ -396,14 +418,27 @@ class OperationsMixin:
         app, _ = self.paths()
         if service not in ('logs', 'backup-logs', 'proxy-logs'):
             raise ValueError('未知日志来源。')
+        max_bytes = 256 * 1024
         def capture(cmd):
             try:
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                result = subprocess.run(cmd, capture_output=True, timeout=15)
             except FileNotFoundError:
                 raise ValueError('未安装所需命令，无法读取日志。')
             except subprocess.TimeoutExpired:
                 raise ValueError('读取日志超时，请稍后重试。')
-            combined = (result.stdout or '') + (result.stderr or '')
+            out, err = result.stdout, result.stderr
+            if isinstance(out, bytes) or isinstance(err, bytes):
+                raw = (out if isinstance(out, bytes) else (out or '').encode('utf-8', 'replace')) + (
+                    err if isinstance(err, bytes) else (err or '').encode('utf-8', 'replace'))
+            else:
+                raw = ((out or '') + (err or '')).encode('utf-8', 'replace')
+            if len(raw) > max_bytes:
+                raw = raw[-max_bytes:]
+                idx = 0
+                while idx < min(3, len(raw)) and (raw[idx] & 0xC0) == 0x80:
+                    idx += 1
+                raw = raw[idx:]
+            combined = raw.decode('utf-8', 'replace')
             if result.returncode:
                 raise ValueError(self._redact(combined.strip()) or '读取日志失败，请确认服务已部署。')
             return self._redact(combined)
@@ -472,12 +507,25 @@ class OperationsMixin:
                 try:self._command(command)
                 except (ValueError,OSError) as error:self.emit('检查未通过：'+str(error))
             if action=='backup-diagnose':
+                diag_parser=parser_for(backup/'vw-backup-config/rclone/rclone.conf', strict=False)
                 for item in self.extended_config()['targets']:
                     if not item.get('enabled',True):continue
+                    rname=item['name']
+                    rtype=diag_parser[rname].get('type','').lower() if rname in diag_parser else ''
+                    directory=item['directory']
+                    if rtype=='s3':
+                        bucket=directory.lstrip('/').split('/',1)[0]
+                        if not bucket:
+                            self.emit('远程 '+rname+' 未配置 Bucket，请检查保存目录。')
+                            continue
+                        probe_target=rname+':'+bucket
+                    else:
+                        probe_target=remote_target(rname,directory)
+                    mounts=self.local_backup_mounts() if rtype=='local' else ()
                     try:
-                        raw=self.rclone(['lsf',item['name']+':'+item['directory'],'--max-depth','1'])
-                        self.emit('远程 '+item['name']+' 可读取；文件项：'+str(len(raw.splitlines())))
-                    except (ValueError,OSError):self.emit('远程 '+item['name']+' 验证失败，请检查授权和目录。')
+                        raw=self.rclone(['lsf',probe_target,'--max-depth','1'],extra_mounts=mounts)
+                        self.emit('远程 '+rname+' 可读取；文件项：'+str(len(raw.splitlines())))
+                    except (ValueError,OSError):self.emit('远程 '+rname+' 验证失败，请检查授权和目录。')
                 self.emit('备份容器日志：')
                 self._command(['docker','logs','--tail','80','vaultwarden-backup'])
             elif action=='doctor':
@@ -525,6 +573,7 @@ class OperationsMixin:
             self._command(self.compose(backup,'pull'))
             if was_running and has_enabled:
                 self._command(self.compose(backup,'up','-d'))
+                self.note_applied('backup')
                 self.emit('备份服务镜像已升级并重新启动。')
             elif not has_enabled:
                 self.emit('最新备份镜像已拉取；因所有备份目标均已停用，未自动启动容器。')
@@ -540,10 +589,17 @@ class OperationsMixin:
         if action=='mail-test':
             env=read_vars(backup/'backup.env')
             if env.get('MAIL_SMTP_ENABLE')!='true':raise ValueError('请先启用并保存备份邮件通知。')
+            mail_to=env.get('MAIL_TO','').strip()
+            if not mail_to:raise ValueError('请先填写并保存收件邮箱。')
+            try:
+                smtp_tokens=shlex.split(env.get('MAIL_SMTP_VARIABLES',''))
+            except ValueError:
+                raise ValueError('备份邮件 SMTP 参数格式不正确，请重新保存邮件通知设置。') from None
+            safe_smtp=' '.join(shlex.quote(token) for token in smtp_tokens)
             with tempfile.TemporaryDirectory(dir=self.state) as folder:
                 file=Path(folder)/'backup.env'
-                write_private(file,'\n'.join(k+'='+v for k,v in env.items())+'\n')
-                script='printf "%s\\n" "Vaultwarden backup test message." | sh -c "exec s-nail $MAIL_SMTP_VARIABLES -s \\"Vaultwarden Backup Test\\" \\"$MAIL_TO\\""'
+                write_private(file,'MAIL_TO='+mail_to+'\nMAIL_SMTP_VARIABLES='+safe_smtp+'\n')
+                script='eval "set -- $MAIL_SMTP_VARIABLES"; printf "%s\\n" "Vaultwarden backup test message." | exec s-nail "$@" -s "Vaultwarden Backup Test" -- "$MAIL_TO"'
                 self._command(['docker','run','--rm','--env-file',str(file),'--entrypoint','sh',
                     'ttionya/vaultwarden-backup:latest','-ec',script],secret=True)
             self.emit('测试邮件已发送，请查看收件箱和垃圾邮件。');return
@@ -583,9 +639,9 @@ class OperationsMixin:
             self.job['result']={'storage_info':{'name':name,'available':available}}
             return
         directory=self.remote_directory(name,data.get('directory',''))
-        target=name+':'+directory.rstrip('/')
+        target=remote_target(name,directory)
         if action=='remote-check':
-            if parser[name].get('type','')=='s3':target=name+':'+directory.split('/',1)[0]
+            if parser[name].get('type','').lower()=='s3':target=name+':'+directory.split('/',1)[0]
             self.rclone_probe(['lsf',target,'--max-depth','1'],remote_file,label='存储')
             self.job['result']={'remote_validation':{'name':name,'directory':directory,'readable':True,'write_checked':False}}
             self.emit('存储可读取；本次验证未写入文件。');return
@@ -598,7 +654,10 @@ class OperationsMixin:
                 for row in rows:
                     path=row.get('Path','')
                     if row.get('IsDir') or not path.lower().endswith(('.zip','.7z')):continue
-                    safe_relative(path)
+                    try:
+                        safe_relative(path)
+                    except ValueError:
+                        continue
                     files.append({'name':path,'size':row['Size'],'modified':row.get('ModTime','')})
             except (ValueError,KeyError,TypeError,AttributeError):raise ValueError('存储返回的文件列表无法识别，请查看任务详情。')
             self.job['result']={'remote_files':files[:200],'remote_location':{'name':name,'directory':directory}};return
@@ -607,14 +666,14 @@ class OperationsMixin:
             filename=safe_relative(data.get('file'))
             if not filename.lower().endswith(('.zip','.7z')):raise ValueError('只能删除 ZIP / 7z 备份文件。')
             if parser[name].get('type','').lower()=='local':raise ValueError('此处仅删除远程备份，不处理本机目录。')
-            self.rclone_probe(['deletefile',target+'/'+filename],remote_file,label='删除远程备份')
+            self.rclone_probe(['deletefile',remote_child(name,directory,filename)],remote_file,label='删除远程备份')
             self.job['result']={'remote_deleted':{'name':name,'directory':directory,'file':filename}}
             self.emit('所选远程备份已删除，已下载到服务器的副本保留。');return
         if action=='remote-download':
             safe_relative(data['file'])
             folder=backup/'backups'/'downloaded';folder.mkdir(parents=True,exist_ok=True,mode=0o700)
             file=folder/(secrets.token_hex(4)+'-'+Path(data['file']).name)
-            try:self.rclone_probe(['copyto',target+'/'+data['file'],'/download/'+file.name],remote_file,label='下载备份',download_dir=folder)
+            try:self.rclone_probe(['copyto',remote_child(name,directory,data['file']),'/download/'+file.name],remote_file,label='下载备份',download_dir=folder)
             except Exception:
                 file.unlink(missing_ok=True);raise
             self.job['result']={'downloaded_file':'downloaded/'+file.name}
@@ -773,20 +832,28 @@ class OperationsMixin:
         _,backup=self.paths()
         base=backup/'vw-backup-config'
         config=base/'rclone/rclone.conf'
+        created_folder=None
         if action=='remote-wizard':
             if not (backup/'backup.env').exists():raise ValueError('请先保存备份计划。')
             from browser_oauth import cancel
             cancel(self)
             old=getattr(self,'remote_wizard',None)
             if old:shutil.rmtree(old['folder'],ignore_errors=True)
+            self.remote_wizard=None
             folder=Path(tempfile.mkdtemp(prefix='remote-wizard-',dir=self.state))
-            (folder/'rclone').mkdir()
-            original=config.read_text() if config.exists() else ''
-            write_private(folder/'rclone/rclone.conf',original)
-            self.remote_wizard={'id':secrets.token_hex(12),'folder':str(folder),'name':data['name'],'type':data['type'],'original':original,'created':time.time(),'guided':data.get('guided',False)}
-            self.remote_wizard.update(directory=data.get('directory',''),set_target=data.get('set_target',False))
-            value=self.rc('config/create',{'name':data['name'],'type':data['type'],'parameters':{'config_is_local':'false'},
-                'opt':{'nonInteractive':True,'all':not self.remote_wizard['guided'],'obscure':True}},folder)
+            created_folder=folder
+            try:
+                (folder/'rclone').mkdir()
+                original=config.read_text() if config.exists() else ''
+                write_private(folder/'rclone/rclone.conf',original)
+                self.remote_wizard={'id':secrets.token_hex(12),'folder':str(folder),'name':data['name'],'type':data['type'],'original':original,'created':time.time(),'guided':data.get('guided',False)}
+                self.remote_wizard.update(directory=data.get('directory',''),set_target=data.get('set_target',False))
+                value=self.rc('config/create',{'name':data['name'],'type':data['type'],'parameters':{'config_is_local':'false'},
+                    'opt':{'nonInteractive':True,'all':not self.remote_wizard['guided'],'obscure':True}},folder)
+            except Exception:
+                shutil.rmtree(folder,ignore_errors=True)
+                self.remote_wizard=None
+                raise
         else:
             wizard=getattr(self,'remote_wizard',None)
             if not wizard or wizard['id']!=data.get('wizard_id') or time.time()-wizard['created']>3600:
@@ -796,71 +863,80 @@ class OperationsMixin:
             value=self.rc('config/update',{'name':wizard['name'],'parameters':{'config_is_local':'false'},
                 'opt':{'nonInteractive':True,'continue':True,'state':wizard['state'],
                 'result':data.get('answer',''),'obscure':True}},Path(wizard['folder']))
-        if getattr(self,'remote_cancelled_job',None)==self.job.get('id'):raise ValueError('存储配置已取消，可重新开始或更新面板。')
-        wizard=self.remote_wizard
-        # The guided route skips only optional client overrides and local-browser questions.
-        for _ in range(16):
+        try:
+            if getattr(self,'remote_cancelled_job',None)==self.job.get('id'):raise ValueError('存储配置已取消，可重新开始或更新面板。')
+            wizard=self.remote_wizard
+            # The guided route skips only optional client overrides and local-browser questions.
+            for _ in range(16):
+                state=value.get('State',value.get('state',''))
+                if not state:break
+                option=value.get('Option') or value.get('option') or {}
+                if not isinstance(option,dict):raise ValueError('云盘配置返回的问题格式无法识别，请重新开始。')
+                key=option.get('Name','')
+                if not state or not wizard.get('guided') or wizard['type'] not in ('drive','onedrive','dropbox') or option.get('Required') or key not in ('client_id','client_secret','root_folder_id','service_account_file','config_is_local'):break
+                answer='false' if key=='config_is_local' else ''
+                value=self.rc('config/update',{'name':wizard['name'],'parameters':{'config_is_local':'false'},'opt':{'nonInteractive':True,'continue':True,'state':state,'result':answer,'obscure':True}},Path(wizard['folder']))
             state=value.get('State',value.get('state',''))
-            if not state:break
-            option=value.get('Option') or value.get('option') or {}
-            if not isinstance(option,dict):raise ValueError('云盘配置返回的问题格式无法识别，请重新开始。')
-            key=option.get('Name','')
-            if not state or not wizard.get('guided') or wizard['type'] not in ('drive','onedrive','dropbox') or option.get('Required') or key not in ('client_id','client_secret','root_folder_id','service_account_file','config_is_local'):break
-            answer='false' if key=='config_is_local' else ''
-            value=self.rc('config/update',{'name':wizard['name'],'parameters':{'config_is_local':'false'},'opt':{'nonInteractive':True,'continue':True,'state':state,'result':answer,'obscure':True}},Path(wizard['folder']))
-        state=value.get('State',value.get('state',''))
-        if value.get('Error') and not state:
-            raise ValueError('云盘配置未完成，请检查授权和服务器网络后重新开始。')
-        wizard['state']=state
-        if state:
-            option=value.get('Option') or value.get('option') or {}
-            if not isinstance(option,dict) or not option.get('Name'):
-                raise ValueError('云盘配置未能返回下一步，请检查授权结果后重新开始。')
-            wizard['choices']=[str(item['Value']).lower() if isinstance(item.get('Value'),bool) else str(item.get('Value','')) for item in option.get('Examples',[]) if 'Value' in item] if option.get('Exclusive') else []
-            # Never echo secret defaults returned by Rclone.
-            if option.get('IsPassword') or re.search(r'pass|token|secret|key',option.get('Name',''),re.I):
-                option['Default']='';option.pop('Value',None)
-            browser=None
-            wizard.pop('oauth_args',None)
-            if option.get('Name')=='config_token':
-                from browser_oauth import arguments,PROVIDERS
-                args=arguments(option.get('Help',''),wizard['type'])
-                if args:
-                    wizard['oauth_args']=args
-                    browser={'provider':PROVIDERS[wizard['type']][0]}
-                    option['Help']='点击生成授权链接，在服务商页面同意后，把返回地址粘贴回面板。无需安装 Rclone 或运行命令。'
-            self.job['result']={'wizard_id':wizard['id'],'question':option,'error':value.get('Error','')}
-            if browser:self.job['result']['oauth_available']=browser
-            self.emit('请在远程存储页面继续填写配置问题。')
-        else:
-            self.emit('云盘配置流程已完成，正在保存存储配置。')
-            original=config.read_text() if config.exists() else ''
-            if original!=wizard['original']:raise ValueError('远程配置已发生变化，请重新开始，避免覆盖其他修改。')
-            candidate=Path(wizard['folder'])/'rclone/rclone.conf'
-            parsed=parser_for(candidate)
-            if wizard['name'] not in parsed:raise ValueError('未能取得完整存储配置，请重新开始授权。')
-            if config.exists():write_private(config.with_name('rclone.conf.panel-backup'),original)
-            updated=False;directory=wizard.get('directory','')
-            def restore_remote():
-                if original:write_private(config,original)
-                else:config.unlink(missing_ok=True)
-            try:
-                write_private(config,candidate.read_text())
-                if wizard.get('set_target'):
-                    targets=[dict(item) for item in self.extended_config()['targets']]
-                    existing=next((item for item in targets if item['name']==wizard['name'] and item['directory']==directory),None)
-                    if existing is not None:existing['enabled']=True
-                    else:targets.append({'name':wizard['name'],'directory':directory,'enabled':True})
-                    from backup_targets import apply
-                    apply(self,targets,restore_extra=restore_remote);updated=True
-            except Exception:
-                restore_remote();raise
-            if directory:
-                try:self.remember_preset_target(wizard['name'],directory)
-                except OSError:self.emit('存储已保存，但浏览目录未能记录；下次浏览时需重新填写目录。')
-            self.job['result']={'wizard_id':wizard['id'],'done':True,'storage_saved':{'name':wizard['name'],'label':'存储','directory':directory,'verified':False,'target_updated':updated,'target_applied':updated and self.application_state()['backup']=='applied'}}
-            self.emit('存储连接与备份目标已保存，目录：'+directory if updated else '存储连接已保存；已有备份目标保持不变。')
-            shutil.rmtree(wizard['folder']);self.remote_wizard=None
+            if value.get('Error') and not state:
+                raise ValueError('云盘配置未完成，请检查授权和服务器网络后重新开始。')
+            wizard['state']=state
+            if state:
+                option=value.get('Option') or value.get('option') or {}
+                if not isinstance(option,dict) or not option.get('Name'):
+                    raise ValueError('云盘配置未能返回下一步，请检查授权结果后重新开始。')
+                wizard['choices']=[str(item['Value']).lower() if isinstance(item.get('Value'),bool) else str(item.get('Value','')) for item in option.get('Examples',[]) if 'Value' in item] if option.get('Exclusive') else []
+                # Never echo secret defaults returned by Rclone.
+                if option.get('IsPassword') or re.search(r'pass|token|secret|key',option.get('Name',''),re.I):
+                    option['Default']='';option.pop('Value',None)
+                browser=None
+                wizard.pop('oauth_args',None)
+                if option.get('Name')=='config_token':
+                    from browser_oauth import arguments,PROVIDERS
+                    args=arguments(option.get('Help',''),wizard['type'])
+                    if args:
+                        wizard['oauth_args']=args
+                        browser={'provider':PROVIDERS[wizard['type']][0]}
+                        option['Help']='点击生成授权链接，在服务商页面同意后，把返回地址粘贴回面板。无需安装 Rclone 或运行命令。'
+                self.job['result']={'wizard_id':wizard['id'],'question':option,'error':value.get('Error','')}
+                if browser:self.job['result']['oauth_available']=browser
+                self.emit('请在远程存储页面继续填写配置问题。')
+            else:
+                try:
+                    self.emit('云盘配置流程已完成，正在保存存储配置。')
+                    original=config.read_text() if config.exists() else ''
+                    if original!=wizard['original']:raise ValueError('远程配置已发生变化，请重新开始，避免覆盖其他修改。')
+                    candidate=Path(wizard['folder'])/'rclone/rclone.conf'
+                    parsed=parser_for(candidate)
+                    if wizard['name'] not in parsed:raise ValueError('未能取得完整存储配置，请重新开始授权。')
+                    if config.exists():write_private(config.with_name('rclone.conf.panel-backup'),original)
+                    updated=False;directory=wizard.get('directory','')
+                    def restore_remote():
+                        if original:write_private(config,original)
+                        else:config.unlink(missing_ok=True)
+                    try:
+                        write_private(config,candidate.read_text())
+                        if wizard.get('set_target'):
+                            targets=[dict(item) for item in self.extended_config()['targets']]
+                            existing=next((item for item in targets if item['name']==wizard['name'] and item['directory']==directory),None)
+                            if existing is not None:existing['enabled']=True
+                            else:targets.append({'name':wizard['name'],'directory':directory,'enabled':True})
+                            from backup_targets import apply
+                            apply(self,targets,restore_extra=restore_remote);updated=True
+                    except Exception:
+                        restore_remote();raise
+                    if directory:
+                        try:self.remember_preset_target(wizard['name'],directory)
+                        except OSError:self.emit('存储已保存，但浏览目录未能记录；下次浏览时需重新填写目录。')
+                    self.job['result']={'wizard_id':wizard['id'],'done':True,'storage_saved':{'name':wizard['name'],'label':'存储','directory':directory,'verified':False,'target_updated':updated,'target_applied':updated and self.application_state()['backup']=='applied'}}
+                    self.emit('存储连接与备份目标已保存，目录：'+directory if updated else '存储连接已保存；已有备份目标保持不变。')
+                finally:
+                    shutil.rmtree(wizard['folder'],ignore_errors=True)
+                    self.remote_wizard=None
+        except Exception:
+            if created_folder is not None:
+                shutil.rmtree(created_folder,ignore_errors=True)
+                self.remote_wizard=None
+            raise
 
     def restore_archive(self,data):
         from manager import read_vars
@@ -910,7 +986,7 @@ class OperationsMixin:
             databases=sorted(list(staging.rglob('db.sqlite3'))+list(staging.rglob('db.*.sqlite3')),key=lambda p:len(p.parts))
             if not databases:raise ValueError('备份内未找到 db.sqlite3，原数据未修改。')
             database=databases[0]
-            with sqlite3.connect('file:'+str(database)+'?mode=ro',uri=True) as conn:
+            with contextlib.closing(sqlite3.connect('file:'+quote(str(database),safe='/')+'?mode=ro',uri=True)) as conn:
                 if conn.execute('pragma quick_check').fetchone()[0]!='ok':raise ValueError('备份数据库校验失败。')
             source=database.parent
             if database.name!='db.sqlite3':database.rename(source/'db.sqlite3')
@@ -959,6 +1035,13 @@ class OperationsMixin:
         scope=data['scope'];delete=data['delete_data']
         managed_proxy=self.proxy_folder() if data.get('remove_proxy') else None
         if data.get('remove_proxy') and not managed_proxy:raise ValueError('没有面板安装的 NPM 或 Nginx 可移除。')
+        if managed_proxy and self.proxy_settings().get('kind')=='npm':
+            panel_file=self.state/'panel.json'
+            if panel_file.is_file():
+                try:route=json.loads(panel_file.read_text()).get('panel_route') or {}
+                except (OSError,ValueError,AttributeError):route={}
+                if isinstance(route,dict) and route.get('protected') and route.get('proxy')=='nginx-proxy-manager':
+                    raise ValueError('当前面板通过该 NPM 受保护访问，请先在终端执行 sudo vwp public 恢复直连后再移除反代。')
         # Explicit roots only. Never remove shared Docker networks or other projects.
         root=self.root()
         if not root.is_absolute() or len(root.parts)<3 or root.is_symlink():
@@ -983,8 +1066,8 @@ class OperationsMixin:
             self._command(self.compose(managed_proxy,'down'))
             if delete:
                 shutil.rmtree(managed_proxy)
-                from manager import update_vars
-                update_vars(self.memory,{'PANEL_PROXY_KIND':'','PANEL_PROXY_DIR':''})
+                if self.memory.is_file():
+                    self.remove_env_keys(self.memory,('PANEL_PROXY_KIND','PANEL_PROXY_DIR'))
         elif self.proxy_folder():
             self.emit('已保留面板安装的反代，避免影响其其他站点。')
         self.emit('服务已卸载。'+('已删除所选服务的数据目录。' if delete else '已保留全部配置、数据库和备份文件，可重新部署。'))

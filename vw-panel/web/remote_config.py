@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 TIMEOUT=60
-ACTIONS=('remote-wizard','remote-continue','remote-oauth-complete')
+ACTIONS=('remote-wizard','remote-continue','remote-oauth-start','remote-oauth-complete')
 
 def run(manager,path,data,folder):
     job_id=manager.job.get('id')
@@ -46,8 +46,8 @@ def cancel(manager,job_id):
     with manager.mutex:
         job=manager.job
         if not job_id or job.get('id')!=job_id:raise ValueError('任务已变化，请刷新后重试。')
+        if job.get('action') not in ACTIONS:raise ValueError('这里只能取消存储配置，不能中断其他操作。')
         if job.get('state')=='running':
-            if job.get('action') not in ACTIONS:raise ValueError('这里只能取消存储配置，不能中断其他操作。')
             if job.get('result',{}).get('done'):raise ValueError('配置已保存，无需取消。')
             manager.remote_cancelled_job=job_id
             job['cancelled']=True
@@ -63,6 +63,10 @@ def cancel(manager,job_id):
         return {'ok':True,'message':'正在取消存储配置，任务结束后即可更新面板。'}
     # An idle wizard owns only its temporary candidate config, not the live file.
     with manager.exclusive():
+        with manager.mutex:
+            job=manager.job
+            if job.get('id')!=job_id:raise ValueError('任务已变化，请刷新后重试。')
+            if job.get('action') not in ACTIONS:raise ValueError('这里只能取消存储配置，不能中断其他操作。')
         from browser_oauth import cancel as cancel_oauth
         cancel_oauth(manager)
         wizard=getattr(manager,'remote_wizard',None)

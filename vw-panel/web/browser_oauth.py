@@ -1,5 +1,6 @@
 """Use rclone's own OAuth exchange; no token or secret enters task results."""
 import hmac
+import http.client
 from pathlib import Path
 import re
 import shlex
@@ -93,7 +94,7 @@ def start(manager,wizard_id):
             if process.poll() is not None:break
             time.sleep(.1)
         raise ValueError('授权服务未能就绪，请确认备份镜像可正常运行后重试。')
-    except (OSError,URLError) as error:
+    except (OSError,URLError,http.client.HTTPException):
         cancel(manager);raise ValueError('生成授权链接失败，请检查服务器网络后重试。') from None
     except Exception:
         cancel(manager);raise
@@ -126,5 +127,5 @@ def complete(manager,wizard_id,callback_url):
         if not token or len(token)>60000:raise ValueError('授权结果无法识别，请重新授权。')
         # Feed the result straight into the original isolated wizard; never return it to the browser.
         manager.remote_question('remote-continue',{'wizard_id':current['id'],'answer':token})
-    except (OSError,URLError):raise ValueError('授权服务连接失败，请重新生成链接。') from None
+    except (OSError,URLError,http.client.HTTPException):raise ValueError('授权服务连接失败，请重新生成链接。') from None
     finally:cancel(manager)

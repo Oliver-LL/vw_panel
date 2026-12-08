@@ -16,18 +16,22 @@ def docker(args):
     return subprocess.run(['docker', *args], capture_output=True, text=True, timeout=5)
 
 
+class _NetworkInspectError(ValueError):
+    """Raised when Docker network inspection itself fails rather than excluding a network."""
+
+
 def existing_network(name):
     if not isinstance(name, str) or not NETWORK_NAME.fullmatch(name) or name in ('bridge', 'host', 'none'):
         raise ValueError('请选择反代容器使用的自定义 Docker 网络，不能使用 bridge、host 或 none。')
     try:
         result = docker(['network', 'inspect', '--format', '{{json .}}', name])
         if result.returncode:
-            raise ValueError('未找到 Docker 网络“%s”，请重新检测或填写现有反代的网络。' % name)
+            raise _NetworkInspectError('未找到 Docker 网络“%s”，请重新检测或填写现有反代的网络。' % name)
         data = json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-        raise ValueError('无法读取 Docker 网络，请确认 Docker 已启动后重新检测。')
+        raise _NetworkInspectError('无法读取 Docker 网络，请确认 Docker 已启动后重新检测。')
     if not isinstance(data, dict):
-        raise ValueError('Docker 网络信息无效，请重新检测。')
+        raise _NetworkInspectError('Docker 网络信息无效，请重新检测。')
     if data.get('Driver') != 'bridge' and not (data.get('Driver') == 'overlay' and data.get('Attachable')):
         raise ValueError('该网络不支持此处的容器接入，请使用自定义 bridge 网络或可接入的 overlay 网络。')
     if data.get('Internal'):
@@ -53,7 +57,10 @@ def busy_web_ports():
 
 
 def proxy_kind(row):
-    image = str(row.get('Image', '')).lower().split('@')[0].split(':')[0]
+    image = str(row.get('Image', '')).lower().split('@', 1)[0]
+    last_colon = image.rfind(':')
+    if last_colon > image.rfind('/'):
+        image = image[:last_colon]
     name = str(row.get('Names', '')).lower()
     if 'nginx-proxy-manager' in image or name in ('npm', 'nginx-proxy-manager'):
         return 'Nginx Proxy Manager'
@@ -112,9 +119,11 @@ def detect_environment():
                     try:
                         existing_network(name)
                         networks[name] = True
-                    except ValueError:
+                    except _NetworkInspectError:
                         networks[name] = False
                         result['complete'] = False
+                    except ValueError:
+                        networks[name] = False
                 if networks[name]:
                     usable.append(name)
             admin=next((p for p in (info.get('ports') or {}).get('81/tcp',[]) or [] if str(p.get('HostPort','')).isdigit()),{})

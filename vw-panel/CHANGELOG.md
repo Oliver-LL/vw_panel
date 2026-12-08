@@ -1,5 +1,23 @@
 # 更新日志
 
+## 0.7.49
+
+- **核心逻辑与安全**：
+  - 修复 `.env` 双引号值未转义 `$` 导致 Docker Compose `env_file` 插值破坏含 `$` 密码（尤其是 `MAIL_SMTP_VARIABLES` 与 `ZIP_PASSWORD`）及 `${` 报错的问题；`read_vars()` 改为 `is_file()` 避免空路径报 `IsADirectoryError`。
+  - 修复托管 Nginx `webroot` 在 `UMask=0077` 下权限为 `0700` 导致 Certbot ACME 返回 HTTP 403 的问题；修复单文件挂载 `Caddyfile` 替换 inode 导致 `caddy reload` 重载旧配置的问题（改为原地写回保留 inode）。
+  - 升级流式 `_command()` 为基于 `selectors` 的非阻塞分块读取，彻底解决子进程静默卡死绕过 900s 超时锁死 `operation.lock` 及 `\r` 无换行内存增长与孤儿进程泄漏问题。
+  - 修复 `updater.py` / `managed_proxy.py` / `browser_oauth.py` 漏捕获 `http.client.HTTPException` 导致更新假死锁死面板 30 分钟的问题，并补齐跨进程更新竞态与 token 校验。
+  - 修复 `mail-test` 对 `MAIL_TO` 二次 shell 展开的注入风险；修复 `ufw insert 1` 在空规则表报 `Invalid position '1'`；增强 `vwp public` 与 `remove-port-rules` 对 nftables 清理与回滚容错。
+  - 修复 `Handler.client_ip()` 信任网关而非 NPM 容器源 IP 导致的登录限流误伤；`/api/backups/download` 放宽至 300s 超时且传输中断不再污染 200 二进制流；修复 SFTP/FTP/local 根目录 `'/'` 列表与下载/删除路径不一致；修复 `panel_domain.repair()` 未清理旧 NPM 记录导致二次重建后永久失效。
+  - 修复 `backup-diagnose` 本地挂载与 S3 空前缀、`read_logs()` 非 UTF-8 字节与 256 KiB 上限、损坏 `rclone.conf`/非法端口致 `/api/config` 报错、`upgrade-backup` 暂停态误标 `applied`、远程向导取消与 `remote-wizard-*`/OAuth 容器泄漏、`SSO_CLIENT_ID` 错标为 `number`、私有镜像仓库端口识别与内部网络误报、`NamedTemporaryFile` 异常后 `self.logfile` 崩溃、`Terminal.stop()` 竞态、域名严格校验与移除受保护 NPM 防误锁等 P2 问题。
+- **前端交互与 UI**：
+  - 修复点“小眼睛”明文显示后的密码框在登出/保存/升级校验中被漏清空的问题；修复「保存目标」提交后永久禁用、日志与上传在登出/401 中断后按钮永久锁死、「备份失败时通知」首次默认关闭、HTTP IP 访问下模态弹窗复制失效、存储向导重启卡死与跨远端覆盖、自动反代探测锁定与手动网络 409、关闭存储弹窗后草稿被锁死等问题。
+  - 修复 `poll()` 1.5s 刷新强行展开 `#task-details` / 清除日志文字选区 / 重建域名标签、并发 `pollConsole()` 重复输出、`startTask()` 连点竞态、隐藏字段提交、`#mail-form` 清空残留、OAuth 错误丢失、远程目录空格、上传非 JSON 报 `SyntaxError`、`Escape` 键层级、拖选误关弹窗、`mountNotice()` Toast 被 `#action-dialog` 遮挡等交互细节。
+  - 修复 `#npm-credentials.form-grid` 网格被覆盖、移动端顶栏溢出、移动端升级失败详情弹窗不可见、`.storage-menu` 缺 `overflow-y: auto`、4 个工作区弹窗重复标题、横屏锁死滚动、`.advanced-toggle` 样式与状态、密码/复制框文字加粗、WCAG AA 文本对比度，并在 `build.py` 中增加 `index.html` 版本号一致性校验。
+- **一体版 Bash 脚本 / CLI / 安装器**：
+  - 修复 `vw_web.sh` 首次启动 `get_env_var ""` 输出 Python 堆栈、网页本地二级目录与 `.7z` 备份在 Bash 中不可见、`setup_backup_service` 无引号写 `backup.env` 与缺少 `[BitwardenBackup] type = local`、15 处密码 `read -s` 缺少 `-r`、Caddyfile 无标记旧块清理与误删其他站点保护、卸载托管反代确认与 `PANEL_PROXY_*` 清理、`_DOCKER_CACHE` 启停陈旧误报、`https://https://` 双前缀、`ENABLE_WEBSOCKET` 同步、`auto_recover_conf` 误判与 P2 边界问题。
+  - 修复 `installer-header.sh` `hostname -I` 丢随机密码、缺失 `panel.json` 跳过初始化、健康检查走代理、首次安装失败残留、`ln -sfn`、EOF 死循环与 `updater.py busy` 检查；修复 `panel-cli.sh` 菜单缺 `|| true` 意外退出与卸载幂等性。
+
 ## 0.7.48
 
 - 彻底理顺三套独立版本边界：独立脚本版（`vw_original.sh`）、纯网页版（`install-vw-web-only.sh` / `release-web.json`）与网页+脚本一体版（`install-vw-web.sh` / `release.json`）互不影响；一体版移除不兼容网页格式的 `vw_original.sh` / `vwp original` 入口，只保留与网页实时同步的一体化 Bash 菜单（`sudo vwp bash`）。

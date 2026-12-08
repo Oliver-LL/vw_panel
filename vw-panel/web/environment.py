@@ -57,8 +57,8 @@ def save_environment(manager,scope,data):
             if value.lower() not in ('true','false'):raise ValueError(key+' 请选择 true 或 false。')
             value=value.lower()
         elif spec['type']=='number':
-            if not re.fullmatch(r'-?\d{1,18}',value):raise ValueError(key+' 必须为整数。')
-            if str(spec['default']).isdigit() and int(value)<0:raise ValueError(key+' 不能为负数。')
+            if not re.fullmatch(r'-?\d{1,18}',value,re.ASCII):raise ValueError(key+' 必须为整数。')
+            if re.fullmatch(r'\d+',str(spec['default']),re.ASCII) and int(value)<0:raise ValueError(key+' 不能为负数。')
         updates[key]=value
     # Validate everything first; then write a single private env file and preserve other keys/comments.
     if not remove:update_vars(file,updates);return

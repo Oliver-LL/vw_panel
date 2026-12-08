@@ -17,11 +17,13 @@ def prepare_storage(manager):
     if not compose.exists():return
     original=compose.read_text()
     # Only change a short volume's container destination, preserving source paths and other settings.
-    revised=re.sub(r'(?<=:)/bitwarden/backup(?=[:\"\x27\s])',STORE,original)
+    revised=re.sub(r'(?<=:)/bitwarden/backup(?=[:\"\x27\s]|$)',STORE,original)
     if WORK in revised:
         raise ValueError('备份使用了自定义临时目录挂载，请将持久目录改挂载到 /vwp/backups，再重启并应用备份服务。')
     env_file=folder/'backup.env';meta_file=folder/'panel-targets.json'
-    parser=configparser.ConfigParser(interpolation=None);parser.read(folder/'vw-backup-config/rclone/rclone.conf')
+    parser=configparser.ConfigParser(interpolation=None)
+    try:parser.read(folder/'vw-backup-config/rclone/rclone.conf')
+    except (configparser.Error,UnicodeDecodeError):raise ValueError('rclone.conf 格式损坏，请检查配置文件。') from None
     local={name for name in parser.sections() if parser[name].get('type','').lower()=='local'}
     env=read_vars(env_file);changes={}
     for index in range(20):
@@ -60,7 +62,9 @@ def run_now(manager):
     if any(isinstance(row,dict) and (row.get('Destination')==WORK or str(row.get('Destination','')).startswith(WORK+'/')) for row in mounts):
         raise ValueError('备份服务仍将本机文件挂载在临时清理目录。请到备份设置点击“重启并应用”修复后再备份；已有文件保留。')
     targets=active_from_env(env)
-    parser=configparser.ConfigParser(interpolation=None);parser.read(folder/'vw-backup-config/rclone/rclone.conf')
+    parser=configparser.ConfigParser(interpolation=None)
+    try:parser.read(folder/'vw-backup-config/rclone/rclone.conf')
+    except (configparser.Error,UnicodeDecodeError):raise ValueError('rclone.conf 格式损坏，请检查配置文件。') from None
     destinations=[]
     for target in targets:
         local=target['name'] in parser and parser[target['name']].get('type','').lower()=='local'

@@ -55,13 +55,19 @@ menu() {
         if [[ "$is_protected" == true ]]; then prompt_extra='p/r'; fi
         read -r -p "请选择 [0-$update_option, $prompt_extra]: " option || return
         case "$option" in
-            1) "$0" info;; 2) "$0" status || true;; 3) "$0" start;; 4) "$0" stop;; 5) "$0" restart;;
-            6) "$0" logs;; 7) "$0" password;; 8) read -r -p '新端口 [回车随机]: ' value; "$0" port "$value";;
-            9) read -r -p '面板 HTTPS 地址: ' value; "$0" domain "$value";;
-            "$uninstall_option") "$0" uninstall; return;;
+            1) "$0" info || true;;
+            2) "$0" status || true;;
+            3) "$0" start || true;;
+            4) "$0" stop || true;;
+            5) "$0" restart || true;;
+            6) trap ':' INT; "$0" logs || true; trap - INT;;
+            7) "$0" password || true;;
+            8) read -r -p '新端口 [回车随机]: ' value || continue; "$0" port "$value" || true;;
+            9) read -r -p '面板 HTTPS 地址: ' value || continue; "$0" domain "$value" || true;;
+            "$uninstall_option") "$0" uninstall || true; if [[ ! -x /usr/local/bin/vwp ]]; then return; fi;;
             "$check_option") "$0" check-update || true;;
             "$update_option") "$0" update || true;;
-            10) "$0" bash;;
+            10) "$0" bash || true;;
             p|P) "$0" public || true;;
             r|R) "$0" repair-proxy || true;;
             0|q|Q) return;;
@@ -143,7 +149,7 @@ PY
         if [[ -f "$panel_root/current/web/panel_domain.py" ]]; then
             python3 "$panel_root/current/web/server.py" remove-port-rules --state-dir "$panel_state" || echo '清理防火墙规则失败，继续卸载面板。'
         fi
-        systemctl disable --now vw-panel
+        systemctl disable --now vw-panel || true
         rm -f /etc/systemd/system/vw-panel.service
         systemctl daemon-reload
         rm -rf -- /opt/vw-panel

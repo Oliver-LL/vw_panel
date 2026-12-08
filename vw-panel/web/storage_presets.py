@@ -215,7 +215,6 @@ def normalize(preset_id, data):
         secret=values.get('secret_access_key','')
         if secret and secret!=secret.strip():
             raise ValueError('Secret Access Key 前后不能带空格，请重新复制原始密钥。')
-        values['bucket'] = values['bucket'].lower()
         if preset_id == 'r2':
             values['account_id'] = values['account_id'].lower()
             if values['account_id'] and not re.fullmatch(r'[a-f0-9]{32}', values['account_id']):

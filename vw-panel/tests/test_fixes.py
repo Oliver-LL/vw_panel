@@ -272,6 +272,151 @@ class BackendRegressionFixesTests(unittest.TestCase):
             res = _sub.run(['bash', str(installer), '--original'], capture_output=True, text=True)
             self.assertNotEqual(res.returncode, 0)
 
+    def test_v0749_dotenv_dollar_escape_and_empty_path_safety(self):
+        # Empty path returns {} instead of raising IsADirectoryError
+        self.assertEqual(read_vars(Path('')), {})
+        # Double-quoted values escape '$' so Docker Compose never interpolates variables
+        sample = "-S smtp-auth-password='abc$def${bar}\\end\"q'"
+        formatted = format_env_value(sample)
+        self.assertTrue(formatted.startswith('"') and formatted.endswith('"'))
+        self.assertIn('\\$def', formatted)
+        self.assertIn('\\${bar}', formatted)
+        env = self.root / 'dollar.env'
+        update_vars(env, {'MAIL_SMTP_VARIABLES': sample, 'PLAIN_DOLLAR': '$argon2id$v=19'})
+        parsed = read_vars(env)
+        self.assertEqual(parsed['MAIL_SMTP_VARIABLES'], sample)
+        self.assertEqual(parsed['PLAIN_DOLLAR'], '$argon2id$v=19')
+
+    def test_v0749_caddyfile_update_preserves_inode_and_nginx_webroot_mode(self):
+        with patch('manager.ensure_caddy_available'):
+            self.manager.save('core', {**self.data, 'mode': 'caddy'})
+        caddy = self.deploy / 'caddy/Caddyfile'
+        inode_before = caddy.stat().st_ino
+        self.manager.save('core', {**self.data, 'mode': 'caddy', 'DOMAIN': 'https://vault2.example.com'})
+        self.assertEqual(caddy.stat().st_ino, inode_before)
+        self.assertIn('vault2.example.com', caddy.read_text())
+
+        # Managed nginx webroot must be world-traversable (0o755) for UID 101 worker
+        mgr2 = Manager(self.root / 'state2', self.root / 'memory2.conf')
+        plan = mgr2.prepare_proxy('nginx', self.root / 'deploy2', 'vault.example.com', 'nginx_default', 'a@example.com', {})
+        old_umask = os.umask(0o077)
+        try:
+            mgr2.write_proxy_plan(plan)
+        finally:
+            os.umask(old_umask)
+        webroot_mode = (self.root / 'deploy2/nginx/webroot').stat().st_mode & 0o777
+        self.assertEqual(webroot_mode, 0o755)
+
+    def test_v0749_streaming_command_timeout_and_non_utf8_read_logs(self):
+        # Streaming Popen must honor timeout even when child writes nothing (no newline)
+        with tempfile.NamedTemporaryFile(mode='w+b', dir=self.root) as log:
+            self.manager.logfile = log
+            real_monotonic = __import__('time').monotonic
+            start = real_monotonic()
+            with patch('manager.time.monotonic', side_effect=lambda: start + (905 if real_monotonic() - start > 0.15 else 0)):
+                with self.assertRaises(ValueError) as ctx:
+                    self.manager._command([sys.executable, '-c', 'import time; time.sleep(10)'])
+            self.manager.logfile = None
+        self.assertIn('超时', str(ctx.exception))
+
+        # read_logs replaces raw non-UTF-8 bytes instead of crashing with UnicodeDecodeError
+        fake = SimpleNamespace(returncode=0, stdout=b'ok\xff\xfeend\n', stderr=b'')
+        with patch('operations.subprocess.run', return_value=fake):
+            result = self.manager.read_logs('logs')
+        self.assertIn('ok', result['output'])
+        self.assertIn('end', result['output'])
+
+    def test_v0749_sso_client_id_text_and_index_version_sync(self):
+        import re as _re
+        catalog = json.loads((ROOT / 'web/env_catalog.json').read_text())
+        sso = next(item for item in catalog['core'] if item.get('key') == 'SSO_CLIENT_ID')
+        self.assertEqual(sso['type'], 'text')
+
+        build_src = (ROOT / 'build.py').read_text()
+        ver = _re.search(r"VERSION\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+)'", build_src).group(1)
+        html = (ROOT / 'web/static/index.html').read_text()
+        found = _re.findall(r'(?:[?&]v=|id="panel-version">|id="popover-current">v|· v)([0-9]+\.[0-9]+\.[0-9]+)', html)
+        self.assertTrue(len(found) >= 5, found)
+        self.assertEqual(set(found), {ver})
+
+    def test_v0749_vw_web_get_env_empty_file_and_admin_token_length(self):
+        import re as _re
+        import subprocess as _sub
+        web_sh = (ROOT / 'vw_web.sh').read_text()
+        get_fn = _re.search(r'^get_env_var\(\) \{.*?^\}', web_sh, _re.S | _re.M).group()
+        probe_dir = self.root / 'env_probe'
+        probe_dir.mkdir()
+        (probe_dir / 'web').symlink_to(ROOT / 'web', target_is_directory=True)
+        sh = probe_dir / 'probe.sh'
+        sh.write_text(get_fn + '\nget_env_var "" DOMAIN\n')
+        res = _sub.run(['bash', str(sh)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, '')
+        self.assertEqual(res.stderr, '')
+
+        # admin-token rejects >= 128 UTF-8 byte passwords clearly
+        with self.assertRaises(ValueError) as ctx:
+            self.manager.start('admin-token', {'password': 'a' * 128})
+        self.assertIn('127', str(ctx.exception))
+
+    def test_v0749_client_ip_trusts_npm_source_ip_and_updater_catches_http_exception(self):
+        import http.client
+        import updater
+        state = self.root / 'panel_state_ip'
+        state.mkdir()
+        server.atomic_json(state / 'panel.json', {
+            'host': '0.0.0.0', 'port': 8787, 'origins': ['https://p.example.com'],
+            'panel_route': {'origin': 'https://p.example.com', 'proxy': 'npm', 'gateway': '172.18.0.1', 'source_ip': '172.18.0.2', 'protected': True},
+        })
+        server.atomic_json(state / 'credentials.json', {'salt': '00' * 16, 'hash': '00' * 32})
+        app = server.Application(state)
+        handler = server.Handler.__new__(server.Handler)
+        handler.server = SimpleNamespace(app=app)
+        handler.client_address = ('172.18.0.2', 54321)
+        handler.headers = {'X-Forwarded-For': '203.0.113.9, 172.18.0.2'}
+        self.assertEqual(handler.client_ip(), '203.0.113.9')
+
+        # Updater check catches IncompleteRead without raising
+        u = updater.Updates(state, ROOT)
+        with patch('updater.fetch', side_effect=http.client.IncompleteRead(b'part')):
+            checked = u.check(force=True)
+        self.assertTrue(checked['error'])
+        self.assertIsNone(checked['latest'])
+
+    def test_v0749_ufw_insert_fallback_and_upgrade_backup_keeps_pending_when_paused(self):
+        import panel_access
+        calls = []
+
+        def fake_run(*cmd):
+            calls.append(list(cmd))
+            if 'status' in cmd:
+                return SimpleNamespace(returncode=0, stdout='Status: active\n', stderr='')
+            if 'insert' in cmd:
+                return SimpleNamespace(returncode=1, stdout='', stderr="ERROR: Invalid position '1'")
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+        with patch('panel_access.run', side_effect=fake_run):
+            panel_access.change(('ufw', 'proto', 'tcp', 'from', 'any', 'to', 'any', 'port', '8787'), True)
+        self.assertTrue(any('insert' in c for c in calls))
+        self.assertTrue(any(c[:2] == ['ufw', 'allow'] for c in calls))
+
+        # upgrade-backup while backup container stopped must NOT mark backup applied
+        self.manager.save('core', self.data)
+        self.manager.save('backup', {
+            'CRON': '0 3 * * *', 'TIMEZONE': 'Asia/Shanghai',
+            'BACKUP_KEEP_DAYS': 30, 'ZIP_PASSWORD': 'BackupPassword123!',
+        })
+        self.assertEqual(self.manager.application_state()['backup'], 'pending')
+        with patch.object(self.manager, '_command', return_value=''), \
+             patch('backup_targets.running', return_value=False):
+            self.manager.start('upgrade-backup', {'confirmed': True})
+            import time
+            deadline = time.monotonic() + 5
+            while self.manager.task()['state'] == 'running' and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertEqual(self.manager.task()['state'], 'success')
+        self.assertEqual(self.manager.application_state()['backup'], 'pending')
+
 
 if __name__ == '__main__':
     unittest.main()

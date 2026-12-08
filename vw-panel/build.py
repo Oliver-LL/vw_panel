@@ -14,6 +14,12 @@ ROOT = Path(__file__).resolve().parent
 if hashlib.sha256((ROOT / 'vw_original.sh').read_bytes()).hexdigest() != 'b6b1777d67ff7906f561c6373d356cd4d4b979e82fe77d5b3eaf30f6e936d3dc':
     raise SystemExit('Original script snapshot changed; refusing to package.')
 paths = ['panel-cli.sh', 'vw_web.sh', 'web/server.py', 'web/panel_domain.py', 'web/panel_access.py', 'web/session_store.py', 'web/manager.py', 'web/compose_yaml.py', 'web/proxy_environment.py', 'web/managed_proxy.py', 'web/existing_npm.py', 'web/updater.py', 'web/operations.py','web/remote_config.py','web/browser_oauth.py','web/backup_targets.py','web/backup_result.py', 'web/storage_presets.py', 'web/environment.py', 'web/env_catalog.json', 'web/tty_worker.py', 'web/static/index.html', 'web/static/app.js', 'web/static/style.css']
+VERSION = '0.7.49'
+_html = (ROOT / 'web/static/index.html').read_text()
+_stale = sorted({m for m in re.findall(r'(?:[?&]v=|id="panel-version">|id="popover-current">v|· v)([0-9]+\.[0-9]+\.[0-9]+)', _html) if m != VERSION})
+if _stale:
+    raise SystemExit(f'Stale version(s) in web/static/index.html ({_stale}); expected {VERSION}.')
+
 header_template = (ROOT / 'installer-header.sh').read_text()
 script_files = {'vw_web.sh', 'web/tty_worker.py'}
 
@@ -34,7 +40,7 @@ def build(edition, installer_name, manifest_name):
     for name in ('installer-header.sh', 'build.py'):
         source.update(name.encode() + b'\0' + (ROOT / name).read_bytes() + b'\0')
 
-    version = {'version': '0.7.48', 'build_id': source.hexdigest(), 'edition': edition}
+    version = {'version': VERSION, 'build_id': source.hexdigest(), 'edition': edition}
     files['version.json'] = (json.dumps(version, sort_keys=True) + '\n').encode()
     if edition == 'full':
         (ROOT / 'version.json').write_bytes(files['version.json'])

@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -108,7 +109,7 @@ class Updates:
                     latest['commit']=commit
                     self.cached = {'latest': latest, 'checked_at': now, 'error': ''}
                     self.next_check = now + CHECK_INTERVAL
-                except (OSError, ValueError, TimeoutError):
+                except (OSError, ValueError, TimeoutError, http.client.HTTPException):
                     self.cached = {'latest': None, 'checked_at': now, 'error': '暂时无法检查 GitHub 更新，请稍后重试。'}
                     self.next_check = now + 900
             latest = self.cached['latest']
@@ -131,14 +132,18 @@ class Updates:
             self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
             # Acknowledgement is returned only after systemd accepts a separate worker.
             guards = []
+            wrote_request = False
             try:
                 for name in ('install.lock', 'operation.lock'):
                     guard = (self.state / name).open('a'); guards.append(guard)
                     try:fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:raise ValueError('安装器或部署任务正在运行，请完成后再升级。')
+                if self.busy():
+                    raise ValueError('面板正在升级，请等待完成。')
                 token = secrets.token_hex(12)
                 request = dict(latest, state='upgrading', token=token, started=time.time(), target_version=latest['version'])
                 private_json(self.state / 'update.json', request)
+                wrote_request = True
                 worker = str(ROOT / 'web/updater.py')
                 result = subprocess.run(['systemd-run', '--unit=vw-panel-update-' + token, '--collect',
                     '--property=Type=exec', sys.executable, worker, 'apply', '--state-dir', str(self.state), '--request', token],
@@ -147,7 +152,8 @@ class Updates:
                     raise OSError('systemd did not accept updater')
             except (OSError, subprocess.SubprocessError):
                 request = {'state': 'failed', 'error': '无法启动升级任务，请检查 systemd-run 和面板服务日志。'}
-                private_json(self.state / 'update.json', request)
+                if wrote_request:
+                    private_json(self.state / 'update.json', request)
                 raise ValueError(request['error'])
             finally:
                 for guard in guards:guard.close()
@@ -168,7 +174,7 @@ class Updates:
                 raise ValueError('升级包与当前版本类型不一致。')
             manifest_name, installer_name = RELEASE_FILES[edition]
             if installed.get('build_id') == expected['build_id']:
-                value.update(state='success', finished=time.time());private_json(path, value);return
+                value.update(state='success', finished=time.time(), error='');return
             commit=expected.get('commit')
             if not commit:
                 # Safely resolve an older request without ever mixing moving branch URLs.
@@ -192,10 +198,19 @@ class Updates:
             if installed.get('build_id') != expected['build_id'] or installed.get('edition', 'full') != edition:
                 raise ValueError('安装后的构建与目标不一致，请重新检查版本。')
             value.update(state='success', finished=time.time(), error='')
+        except http.client.HTTPException:
+            value.update(state='failed', finished=time.time(), error='下载更新中断，请稍后重试。')
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             value.update(state='failed', finished=time.time(), error=str(error))
+        except Exception:
+            value.update(state='failed', finished=time.time(), error='升级过程中发生意外错误，请查看 /var/lib/vw-panel/update.log 后重试。')
         finally:
-            private_json(path, value)
+            try:
+                current = json.loads(path.read_text()) if path.exists() else {}
+            except (OSError, ValueError):
+                current = {}
+            if current.get('token') == token:
+                private_json(path, value)
             shutil.rmtree(folder, ignore_errors=True)
 
 

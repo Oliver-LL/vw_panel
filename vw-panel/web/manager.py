@@ -10,6 +10,9 @@ import os
 from pathlib import Path
 import re
 import secrets
+import selectors
+import shutil
+import stat
 import subprocess
 _REAL_SUBPROCESS_RUN = subprocess.run
 import tempfile
@@ -24,16 +27,16 @@ def format_env_value(value):
     value = str(value)
     # Docker Compose env_file does not interpret backslash escapes inside single quotes.
     # Use single quotes for plain values (preserving '$' verbatim and legacy shell compatibility),
-    # and double quotes with '\\' and '\"' escaping when the value contains single quotes or backslashes.
+    # and double quotes with '\\', '\"', and '\$' escaping when the value contains single quotes or backslashes.
     if "'" in value or '\\' in value:
-        escaped = value.replace('\\', '\\\\').replace('"', '\\"')
+        escaped = value.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$')
         return '"' + escaped + '"'
     return "'" + value + "'"
 
 
 def read_vars(path):
     values = {}
-    if path.exists():
+    if path.is_file():
         for line in path.read_text().splitlines():
             if '=' not in line or line.lstrip().startswith('#'):
                 continue
@@ -41,7 +44,7 @@ def read_vars(path):
             if len(value) >= 2 and value.startswith("'") and value.endswith("'"):
                 value = re.sub(r'\\(.)', lambda m: m.group(1) if m.group(1) in ("'", '\\') else m.group(0), value[1:-1])
             elif len(value) >= 2 and value.startswith('"') and value.endswith('"'):
-                value = re.sub(r'\\(.)', lambda m: m.group(1) if m.group(1) in ('"', '\\') else m.group(0), value[1:-1])
+                value = re.sub(r'\\(.)', lambda m: m.group(1) if m.group(1) in ('"', '\\', '$') else m.group(0), value[1:-1])
             values[key] = value
     return values
 
@@ -56,6 +59,56 @@ def write_private(path, text):
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def write_in_place_private(path, text):
+    # Preserve the inode of an existing regular file (e.g. a single-file Docker bind mount like Caddyfile).
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError('配置文件不能是符号链接。')
+    if not path.exists():
+        write_private(path, text)
+        return
+    if not path.is_file():
+        raise ValueError('配置路径不是普通文件。')
+    data = text.encode('utf-8')
+    flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        original = b''.join(chunks)
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                written += os.write(fd, view[written:])
+            os.ftruncate(fd, len(data))
+            os.fsync(fd)
+        except OSError:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                view = memoryview(original)
+                restored = 0
+                while restored < len(original):
+                    restored += os.write(fd, view[restored:])
+                os.ftruncate(fd, len(original))
+                os.fsync(fd)
+            except OSError:
+                pass
+            raise
+        mode = stat.S_IMODE(st.st_mode)
+        if mode not in (0o600, 0o640, 0o644):
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
 
 
 def update_vars(path, updates):
@@ -112,6 +165,9 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                     stale.unlink(missing_ok=True)
                 except OSError:
                     pass
+            for stale_dir in self.state.glob('remote-wizard-*'):
+                if stale_dir.is_dir() and not stale_dir.is_symlink():
+                    shutil.rmtree(stale_dir, ignore_errors=True)
 
     @contextlib.contextmanager
     def exclusive(self):
@@ -226,7 +282,7 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                     'url': url, 'user': section.get('user', ''),
                     'directory': env.get('RCLONE_REMOTE_DIR', '/VaultBackup'),
                     'password_set': bool(section.get('pass'))}
-        except configparser.Error:
+        except (configparser.Error, UnicodeDecodeError):
             return {'name': '', 'type': 'unknown'}
 
     def files(self):
@@ -234,7 +290,7 @@ class Manager(ManagedProxyMixin, OperationsMixin):
         folder = backup / 'backups'
         if not folder.exists():
             return []
-        files = sorted((p for p in folder.rglob('*') if p.is_file() and not p.is_symlink()),
+        files = sorted((p for p in folder.rglob('*') if p.is_file() and not p.is_symlink() and not p.name.endswith('.uploading')),
                        key=lambda p: p.stat().st_mtime, reverse=True)[:40]
         return [{'name': str(p.relative_to(folder)), 'size': p.stat().st_size, 'modified': p.stat().st_mtime}
                 for p in files]
@@ -371,9 +427,16 @@ class Manager(ManagedProxyMixin, OperationsMixin):
         p = urlsplit(domain)
         if p.scheme != 'https' or not p.hostname or p.path not in ('', '/') or p.query or p.fragment or p.username or p.password:
             raise ValueError('请输入完整的 HTTPS 密码库域名，不带路径。')
-        if not re.fullmatch(r'[A-Za-z0-9.-]+', p.hostname):
+        host = p.hostname
+        labels = host.split('.') if host else []
+        if (not host or host.startswith('.') or host.endswith('.') or '..' in host
+                or len(host) > 253
+                or any(not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label) for label in labels)):
             raise ValueError('域名格式不正确。')
-        p.port
+        try:
+            p.port
+        except ValueError:
+            raise ValueError('域名端口格式不正确。')
         password = data.get('ADMIN_TOKEN', '')
         updates = {'DOMAIN': domain.rstrip('/'), 'SERVER_ADMIN_EMAIL': text(data.get('SERVER_ADMIN_EMAIL', ''), '邮箱')}
         for key in ('SIGNUPS_ALLOWED', 'INVITATIONS_ALLOWED', 'SENDS_ALLOWED'):
@@ -450,21 +513,25 @@ class Manager(ManagedProxyMixin, OperationsMixin):
             # Script memory uses double quoted literals; only validated topology values enter it.
             write_private(self.memory, '\n'.join('%s="%s"' % (k, v) for k, v in memory.items()) + '\n')
             updates.update(TZ='Asia/Shanghai', WEB_VAULT_ENABLED='true', ENABLE_DB_WAL='true')
-        elif current['mode'] == 'caddy' and current['core'].get('DOMAIN') != domain.rstrip('/'):
-            caddy_file=Path(memory.get('CADDY_DIR','/nonexistent'))/'Caddyfile'
-            if not caddy_file.exists():raise ValueError('没有找到已管理的 Caddy 配置文件。')
-            content=caddy_file.read_text()
-            old_host=urlsplit(current['core'].get('DOMAIN','')).netloc
-            begin='# BEGIN VW_MANAGED '+old_host
-            end='# END VW_MANAGED '+old_host
-            if begin in content and end in content:
-                replacement='# BEGIN VW_MANAGED '+p.netloc+'\n'+p.netloc+' {\n reverse_proxy vaultwarden:80\n}\n# END VW_MANAGED '+p.netloc
-                content=content[:content.index(begin)]+replacement+content[content.index(end)+len(end):]
-            elif content.count('reverse_proxy')==1 and content.count('{')==1 and old_host in content:
-                content=content.replace(old_host,p.netloc,1)
-            else:raise ValueError('未识别到独立或带管理标记的站点配置，已保留原文件。')
-            write_private(caddy_file.with_name('Caddyfile.panel-backup'),caddy_file.read_text())
-            write_private(caddy_file,content)
+        elif current['mode'] == 'caddy':
+            if p.port not in (None, 443):
+                raise ValueError('自动安装的反代使用 HTTPS 443 端口。')
+            if current['core'].get('DOMAIN') != domain.rstrip('/'):
+                caddy_file=Path(memory.get('CADDY_DIR','/nonexistent'))/'Caddyfile'
+                if not caddy_file.exists():raise ValueError('没有找到已管理的 Caddy 配置文件。')
+                original_caddy=caddy_file.read_text()
+                content=original_caddy
+                old_host=urlsplit(current['core'].get('DOMAIN','')).netloc
+                begin='# BEGIN VW_MANAGED '+old_host
+                end='# END VW_MANAGED '+old_host
+                if begin in content and end in content:
+                    replacement='# BEGIN VW_MANAGED '+p.netloc+'\n'+p.netloc+' {\n reverse_proxy vaultwarden:80\n}\n# END VW_MANAGED '+p.netloc
+                    content=content[:content.index(begin)]+replacement+content[content.index(end)+len(end):]
+                elif content.count('reverse_proxy')==1 and content.count('{')==1 and old_host in content:
+                    content=content.replace(old_host,p.netloc,1)
+                else:raise ValueError('未识别到独立或带管理标记的站点配置，已保留原文件。')
+                write_private(caddy_file.with_name('Caddyfile.panel-backup'),original_caddy)
+                write_in_place_private(caddy_file,content)
         if current['configured'] and current['mode'] in ('npm', 'nginx'):
             if p.port not in (None, 443):raise ValueError('自动安装的反代使用 HTTPS 443 端口。')
             plan = self.prepare_proxy(current['mode'], self.root(), p.hostname, current['network'], updates['SERVER_ADMIN_EMAIL'], data, existing=True)
@@ -504,6 +571,8 @@ class Manager(ManagedProxyMixin, OperationsMixin):
             password = secret_text(data.get('password', ''), '管理口令')
             if len(password) < 12:
                 raise ValueError('管理口令至少 12 个字符。')
+            if len(password.encode('utf-8')) > 127:
+                raise ValueError('管理口令 UTF-8 长度不能超过 127 字节。')
         elif action == 'remote-save':
             url = text(data.get('url', ''), 'WebDAV 地址')
             parsed = urlsplit(url)
@@ -520,20 +589,27 @@ class Manager(ManagedProxyMixin, OperationsMixin):
         # Acquire the cross-process lock before returning, avoiding a start/start race.
         guard = self.exclusive()
         guard.__enter__()
-        with self.mutex:
-            if self.logfile:
-                self.logfile.close()
-                Path(self.logfile.name).unlink(missing_ok=True)
-            self.logfile = tempfile.NamedTemporaryFile(mode='w+b', delete=False, dir=self.state, prefix='panel-task-', suffix='.log')
-            self.job = {'id': secrets.token_hex(8), 'state': 'running', 'title': titles[action],
-                        'output': '', 'error': '', 'action': action, 'started': time.time()}
-            self.task_worker=threading.Thread(target=self._run, args=(action, password, guard, application), daemon=True)
-            self.task_worker_job=self.job['id']
-            try:self.task_worker.start()
-            except Exception:
-                self.job.update(state='failed',error='无法启动后台任务，请稍后重试。')
-                guard.__exit__(None,None,None)
-                raise ValueError('无法启动后台任务，请稍后重试。')
+        try:
+            with self.mutex:
+                if self.logfile:
+                    old_log = self.logfile
+                    self.logfile = None
+                    try:
+                        old_log.close()
+                    finally:
+                        Path(old_log.name).unlink(missing_ok=True)
+                self.logfile = tempfile.NamedTemporaryFile(mode='w+b', delete=False, dir=self.state, prefix='panel-task-', suffix='.log')
+                self.job = {'id': secrets.token_hex(8), 'state': 'running', 'title': titles[action],
+                            'output': '', 'error': '', 'action': action, 'started': time.time()}
+                self.task_worker=threading.Thread(target=self._run, args=(action, password, guard, application), daemon=True)
+                self.task_worker_job=self.job['id']
+                try:self.task_worker.start()
+                except Exception:
+                    self.job.update(state='failed',error='无法启动后台任务，请稍后重试。')
+                    raise ValueError('无法启动后台任务，请稍后重试。')
+        except Exception:
+            guard.__exit__(None, None, None)
+            raise
         return self.task()
 
     def _redact(self, raw):
@@ -568,41 +644,96 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                     )
                 except OSError as error:
                     raise ValueError('无法启动命令：' + str(error))
-                if input_text is not None:
-                    try:
-                        proc.stdin.write(input_text.encode())
-                        proc.stdin.close()
-                    except OSError:
-                        pass
                 chunks = []
                 collected = 0
                 deadline = time.monotonic() + 900
+                selector = selectors.DefaultSelector()
                 try:
-                    while True:
-                        line = proc.stdout.readline()
-                        if not line:
-                            break
-                        if time.monotonic() > deadline:
-                            proc.kill()
-                            proc.wait(timeout=5)
-                            raise ValueError('操作超时，请检查容器日志后再重试。')
-                        text_line = self._redact(line.decode('utf-8', 'replace'))
+                    if input_text is not None:
+                        try:
+                            proc.stdin.write(input_text.encode())
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                    fd = proc.stdout.fileno()
+                    selector.register(fd, selectors.EVENT_READ)
+                    buf = bytearray()
+                    line_limit = 8192
+
+                    def flush_bytes(raw_bytes):
+                        nonlocal collected
+                        if not raw_bytes:
+                            return
+                        text_line = self._redact(raw_bytes.decode('utf-8', 'replace'))
                         if collected < 256000:
-                            chunks.append(text_line)
-                            collected += len(text_line)
+                            take = text_line[:256000 - collected]
+                            chunks.append(take)
+                            collected += len(take)
                         with self.mutex:
                             if self.logfile:
                                 self.logfile.write(text_line.encode())
                                 self.logfile.flush()
-                    remaining = max(1, deadline - time.monotonic())
+
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(args, 900)
+                        if not selector.select(timeout=min(1.0, remaining)):
+                            continue
+                        data = os.read(fd, 4096)
+                        if not data:
+                            break
+                        buf.extend(data)
+                        while True:
+                            nl = buf.find(b'\n')
+                            cr = buf.find(b'\r')
+                            if nl == -1 and cr == -1:
+                                break
+                            idx = nl if cr == -1 else (cr if nl == -1 else min(nl, cr))
+                            end = idx + 2 if buf[idx:idx + 2] == b'\r\n' else idx + 1
+                            flush_bytes(bytes(buf[:end]))
+                            del buf[:end]
+                        while len(buf) >= line_limit:
+                            cut = line_limit
+                            while cut > line_limit - 4 and (buf[cut - 1] & 0xC0) == 0x80:
+                                cut -= 1
+                            if cut > line_limit - 4 and (buf[cut - 1] & 0xC0) == 0xC0:
+                                cut -= 1
+                            flush_bytes(bytes(buf[:cut]))
+                            del buf[:cut]
+                    if buf:
+                        flush_bytes(bytes(buf))
+                        buf.clear()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(args, 900)
                     returncode = proc.wait(timeout=remaining)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
                     raise ValueError('操作超时，请检查容器日志后再重试。')
                 finally:
+                    try:
+                        selector.close()
+                    except OSError:
+                        pass
+                    if proc.stdin and not proc.stdin.closed:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
                     if proc.stdout:
-                        proc.stdout.close()
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=5)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
                 raw = ''.join(chunks)
                 if returncode:
                     raise ValueError('命令执行失败，请查看任务详情。')
@@ -690,7 +821,6 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                 return
             if action in EXTRA_TASKS:
                 self.run_extended(action,password)
-                if action=='upgrade-backup':self.note_applied('backup')
                 succeeded=True
                 return
             if not (app / 'docker-compose.yml').exists() and action not in ('logs', 'backup-logs', 'install-docker'):
@@ -722,7 +852,10 @@ class Manager(ManagedProxyMixin, OperationsMixin):
                     raise ValueError('请先保存备份计划和加密密码。')
                 config = backup / 'vw-backup-config/rclone/rclone.conf'
                 parser = configparser.ConfigParser(interpolation=None)
-                parser.read(config)
+                try:
+                    parser.read(config)
+                except (configparser.Error, UnicodeDecodeError):
+                    raise ValueError('rclone.conf 格式损坏，请检查配置文件。') from None
                 previous = dict(parser['PanelWebDAV']) if 'PanelWebDAV' in parser else {}
                 if password['password']:
                     obscured = self._command(['docker', 'run', '--rm', '-i', 'ttionya/vaultwarden-backup:latest',

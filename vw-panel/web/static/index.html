@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Vaultwarden · 管理中心</title>
-  <link rel="stylesheet" href="/style.css?v=0.7.47">
-  <script src="/app.js?v=0.7.47" defer></script>
+  <link rel="stylesheet" href="/style.css?v=0.7.49">
+  <script src="/app.js?v=0.7.49" defer></script>
 </head>
 <body>
 
@@ -126,7 +126,7 @@
         <details id="version-menu">
           <summary id="check-updates" class="version update-version" aria-label="查看版本和更新" aria-haspopup="dialog" aria-controls="panel-update">
             <span>VW PANEL</span>
-            <span class="version-pill"><b id="panel-version">0.7.47</b><i id="update-dot" hidden></i></span>
+            <span class="version-pill"><b id="panel-version">0.7.49</b><i id="update-dot" hidden></i></span>
           </summary>
           <section id="panel-update" class="panel-update" role="dialog" aria-labelledby="update-heading" tabindex="-1">
             <header class="version-popover-head">
@@ -134,7 +134,7 @@
               <button id="refresh-updates" type="button" aria-label="重新检查更新" title="重新检查更新">↻</button>
             </header>
             <div class="version-popover-release">
-              <strong id="popover-current">v0.7.47</strong>
+              <strong id="popover-current">v0.7.49</strong>
               <p>最新版本：<span id="popover-latest">检查中…</span></p>
             </div>
             <div class="version-popover-status" role="status">
@@ -158,7 +158,7 @@
       <header class="topbar">
         <div class="topbar-left">
           <button id="nav-toggle" class="icon-btn mobile-only" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false">☰</button>
-          <span class="breadcrumb-wrap">工作空间 <span class="slash">/</span> <b id="breadcrumb">运行概览</b></span>
+          <span class="breadcrumb-wrap"><span class="breadcrumb-root">工作空间 <span class="slash">/</span> </span><b id="breadcrumb">运行概览</b></span>
         </div>
         <div class="topbar-right">
           <a id="topbar-task-pill" class="task-pill" href="#tasks" hidden><i class="mini-spinner" aria-hidden="true"></i><span id="topbar-task-label">后台任务执行中</span></a>
@@ -466,7 +466,7 @@
 
                 <label class="field">
                   <span>宿主机转发端口</span>
-                  <input name="port" type="number" value="8080">
+                  <input name="port" type="number" min="1024" max="65535" value="8080">
                   <small>宿主机反代指向 127.0.0.1:此端口。</small>
                 </label>
 
@@ -1388,7 +1388,7 @@
                 <strong>一体化 Bash 控制台</strong>
                 <small>与网页共享同一套配置与任务锁的终端菜单；日常管理推荐直接使用左侧原生页面</small>
               </span>
-              <span class="advanced-toggle">展开 ↓</span>
+              <span class="advanced-toggle" aria-hidden="true"></span>
             </summary>
             <p class="muted">一体化控制台运行与网页完全同步的 Bash 菜单，运行期间不能同时执行表单保存或后台任务。</p>
             <div class="toolbar">
@@ -1408,8 +1408,8 @@
                 <button id="send" type="submit" class="primary" disabled>发送</button>
               </form>
               <div class="terminal-controls">
-                <button id="enter" type="button">仅回车</button>
-                <button id="interrupt" type="button">中断 (Ctrl+C)</button>
+                <button id="enter" type="button" disabled>仅回车</button>
+                <button id="interrupt" type="button" disabled>中断 (Ctrl+C)</button>
                 <button id="secret" type="button">隐藏输入</button>
               </div>
             </div>
@@ -1460,7 +1460,7 @@
 
         <footer>
           <span>Vaultwarden 管理中心</span>
-          <span>为你的私人密码库而造 · v0.7.48</span>
+          <span>为你的私人密码库而造 · v0.7.49</span>
         </footer>
       </main>
     </div>

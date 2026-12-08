@@ -126,6 +126,22 @@ _file_mtime() {
 # 安全解压: 优先用 python3 (密码走环境变量，不暴露给 ps)，回退到 unzip -P
 _unzip_with_password() {
     local password="$1" src="$2" dest="$3"
+    case "$src" in
+        *.7z|*.7Z)
+            local sz_bin=""
+            if command -v 7z >/dev/null 2>&1; then
+                sz_bin="7z"
+            elif command -v 7zz >/dev/null 2>&1; then
+                sz_bin="7zz"
+            elif command -v 7za >/dev/null 2>&1; then
+                sz_bin="7za"
+            else
+                return 2
+            fi
+            "$sz_bin" x -y "-p$password" "-o$dest" "$src" >/dev/null 2>&1
+            return $?
+            ;;
+    esac
     if command -v python3 >/dev/null 2>&1; then
         UNZIP_PASSWORD="$password" python3 -c "
 import zipfile, os, sys
@@ -286,6 +302,10 @@ auto_recover_conf() {
             local host_port=""
             local caddy_networks=""
             local matched_net=""
+            local custom_net=""
+            local recovered_mode=""
+            local candidate_caddy_cid=""
+            local CADDY_CID=""
             echo -e "${YELLOW}🔍 记忆文件丢失，正在通过存活容器逆向重建记忆配置...${NC}"
             VW_DATA_MNT=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$VW_CID" || true)
             if [ -n "$VW_DATA_MNT" ]; then
@@ -294,15 +314,44 @@ auto_recover_conf() {
                 set_conf_var "VW_DIR" "\"$VW_DIR\""
 
                 vaultwarden_networks=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$VW_CID" 2>/dev/null | xargs || true)
+                for candidate_net in $vaultwarden_networks; do
+                    case "$candidate_net" in
+                        bridge|host|none|ingress)
+                            continue
+                            ;;
+                    esac
+                    custom_net="$candidate_net"
+                    break
+                done
+
                 host_binding=$(docker inspect -f '{{range $p, $bindings := .HostConfig.PortBindings}}{{if eq $p "80/tcp"}}{{range $bindings}}{{.HostIp}}:{{.HostPort}} {{end}}{{end}}{{end}}' "$VW_CID" 2>/dev/null | awk 'NF { print $1; exit }')
                 if [ -n "$host_binding" ]; then
                     host_ip="${host_binding%%:*}"
                     host_port="${host_binding##*:}"
                 fi
-                
-                # 同步找回 Caddy
-                CADDY_CID=$(docker ps -a --format '{{.ID}}\t{{.Image}}' 2>/dev/null | awk -F '\t' '$2 ~ /(^|\/)caddy([:@]|$)/ || $2 ~ /^caddy([:@]|$)/ { print $1; exit }')
-                if [ -n "$CADDY_CID" ]; then
+
+                # 仅当 Caddy 与 vaultwarden 实际共享自定义网络时才识别为 caddy 模式
+                if [ -n "$vaultwarden_networks" ]; then
+                    while IFS= read -r candidate_caddy_cid; do
+                        [ -n "$candidate_caddy_cid" ] || continue
+                        caddy_networks=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$candidate_caddy_cid" 2>/dev/null | xargs || true)
+                        for candidate_net in $vaultwarden_networks; do
+                            case "$candidate_net" in
+                                bridge|host|none|ingress)
+                                    continue
+                                    ;;
+                            esac
+                            if echo " $caddy_networks " | grep -Fq " $candidate_net "; then
+                                matched_net="$candidate_net"
+                                CADDY_CID="$candidate_caddy_cid"
+                                break
+                            fi
+                        done
+                        [ -n "$matched_net" ] && break
+                    done < <(docker ps -a --format '{{.ID}}\t{{.Image}}' 2>/dev/null | awk -F '\t' '$2 ~ /(^|\/)caddy([:@]|$)/ || $2 ~ /^caddy([:@]|$)/ { print $1 }')
+                fi
+
+                if [ -n "$matched_net" ] && [ -n "$CADDY_CID" ]; then
                     CADDY_FILE_SRC=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/caddy/Caddyfile"}}{{.Source}}{{end}}{{end}}' "$CADDY_CID" || true)
                     if [ -n "$CADDY_FILE_SRC" ]; then
                         CADDY_DIR=$(dirname "$CADDY_FILE_SRC")
@@ -314,40 +363,37 @@ auto_recover_conf() {
                         set_conf_var "CADDY_DIR" "\"$CADDY_DIR\""
                         set_conf_var "EXISTING_CADDY_ID" "\"$CADDY_CID\""
                     fi
+                    set_conf_var "DOCKER_NET" "\"$matched_net\""
+                    set_conf_var "DOCKER_NET_OWNED" "\"false\""
+                    set_conf_var "PROXY_MODE" "\"caddy\""
+                    recovered_mode="caddy"
                 fi
 
-                if [ -n "$CADDY_CID" ] && [ -n "$vaultwarden_networks" ]; then
-                    caddy_networks=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$CADDY_CID" 2>/dev/null | xargs || true)
-                    for candidate_net in $vaultwarden_networks; do
-                        if echo " $caddy_networks " | grep -Fq " $candidate_net "; then
-                            matched_net="$candidate_net"
-                            break
-                        fi
-                    done
-                    if [ -n "$matched_net" ]; then
-                        set_conf_var "DOCKER_NET" "\"$matched_net\""
-                        set_conf_var "DOCKER_NET_OWNED" "\"false\""
-                        set_conf_var "PROXY_MODE" "\"caddy\""
-                    fi
-                elif [ -n "$host_port" ] && [ -n "$host_ip" ] && [ "$host_ip" != "0.0.0.0" ] && [ "$host_ip" != "" ]; then
+                if [ -z "$recovered_mode" ] && [ -n "$host_port" ] && [ -n "$host_ip" ] && [ "$host_ip" != "0.0.0.0" ] && [ "$host_ip" != "" ]; then
                     set_conf_var "PROXY_MODE" "\"host_ext\""
                     set_conf_var "EXT_PORT" "\"$host_port\""
-                    set_conf_var "DOCKER_NET_OWNED" "\"false\""
-                elif [ -n "$vaultwarden_networks" ]; then
-                    for candidate_net in $vaultwarden_networks; do
-                        case "$candidate_net" in
-                            bridge|host|none|ingress)
-                                continue
-                                ;;
-                        esac
-                        matched_net="$candidate_net"
-                        break
-                    done
-                    if [ -n "$matched_net" ]; then
-                        set_conf_var "DOCKER_NET" "\"$matched_net\""
-                        set_conf_var "DOCKER_NET_OWNED" "\"false\""
-                        set_conf_var "PROXY_MODE" "\"docker_ext\""
+                    set_conf_var "SKIP_CADDY" "\"true\""
+                    if [ -n "$custom_net" ]; then
+                        set_conf_var "DOCKER_NET" "\"$custom_net\""
                     fi
+                    set_conf_var "DOCKER_NET_OWNED" "\"false\""
+                    recovered_mode="host_ext"
+                fi
+
+                if [ -z "$recovered_mode" ] && [ -n "$custom_net" ]; then
+                    set_conf_var "DOCKER_NET" "\"$custom_net\""
+                    set_conf_var "DOCKER_NET_OWNED" "\"false\""
+                    set_conf_var "PROXY_MODE" "\"docker_ext\""
+                    recovered_mode="docker_ext"
+                fi
+
+                # 同步找回网页面板托管的 NPM / Nginx 反代状态
+                if [ -f "$VW_DIR/npm/settings.json" ]; then
+                    set_conf_var "PANEL_PROXY_KIND" "\"npm\""
+                    set_conf_var "PANEL_PROXY_DIR" "\"$VW_DIR/npm\""
+                elif [ -f "$VW_DIR/nginx/settings.json" ]; then
+                    set_conf_var "PANEL_PROXY_KIND" "\"nginx\""
+                    set_conf_var "PANEL_PROXY_DIR" "\"$VW_DIR/nginx\""
                 fi
                 echo -e "${GREEN}✅ 记忆配置找回成功！${NC}"
                 sleep 1
@@ -364,7 +410,7 @@ load_conf_vars() {
 
     [ -f "$CONF_FILE" ] || return 0
 
-    while IFS='=' read -r key raw_val; do
+    while IFS='=' read -r key raw_val || [ -n "$key" ]; do
         key="${key%$'\r'}"
         raw_val="${raw_val%$'\r'}"
         case "$key" in
@@ -375,9 +421,12 @@ load_conf_vars() {
         [[ " $CONF_ALLOWED_KEYS " == *" $key "* ]] || continue
 
         val="$raw_val"
-        if [[ "$val" == \"*\" && "$val" == *\" ]]; then
+        if [ "${#val}" -ge 2 ] && [[ "$val" == \"*\" ]]; then
             val="${val#\"}"
             val="${val%\"}"
+        elif [ "${#val}" -ge 2 ] && [[ "$val" == \'*\' ]]; then
+            val="${val#\'}"
+            val="${val%\'}"
         fi
         printf -v "$key" '%s' "$val"
     done < "$CONF_FILE"
@@ -433,20 +482,22 @@ persist_runtime_state_defaults() {
     return 0
 }
 
-# 兼容旧版本记忆：补齐缺失的 PROXY_MODE 状态
-if [ -z "$PROXY_MODE" ]; then
-    if [ "$SKIP_CADDY" == "true" ]; then
-        PROXY_MODE="host_ext"
-        EXT_PORT=${EXT_PORT:-8080}
-    else
-        PROXY_MODE="caddy"
+_apply_runtime_state_fallbacks() {
+    # 兼容旧版本记忆：补齐缺失的 PROXY_MODE 状态
+    if [ -z "$PROXY_MODE" ]; then
+        if [ "$SKIP_CADDY" == "true" ]; then
+            PROXY_MODE="host_ext"
+            EXT_PORT=${EXT_PORT:-8080}
+        else
+            PROXY_MODE="caddy"
+        fi
     fi
-fi
 
-# 兼容旧版本记忆：未记录网络归属时，默认按“非脚本创建”处理，避免误删用户网络
-if [ -z "$DOCKER_NET_OWNED" ]; then
-    DOCKER_NET_OWNED="false"
-fi
+    # 兼容旧版本记忆：未记录网络归属时，默认按“非脚本创建”处理，避免误删用户网络
+    if [ -z "$DOCKER_NET_OWNED" ]; then
+        DOCKER_NET_OWNED="false"
+    fi
+}
 
 infer_backup_mode() {
     local backup_compose=""
@@ -681,7 +732,7 @@ _ask_bool() {
         echo -e "   ${GREEN}1) 开启 (true)${NC}" >&2
         echo -e "   ${RED}2) 关闭 (false)${NC}" >&2
         echo -e "   ${YELLOW}q) 取消并返回${NC}" >&2
-        read -p "请选择 [1, 2, q]: " choice < /dev/tty
+        read -p "请选择 [1, 2, q]: " choice < /dev/tty || { echo ""; break; }
         if [ "$choice" = "1" ]; then echo "true"; break
         elif [ "$choice" = "2" ]; then echo "false"; break
         elif [[ "$choice" == "q" || "$choice" == "Q" ]]; then echo ""; break 
@@ -710,11 +761,16 @@ _view_container_log() {
     echo " 1) 查看最近 100 行日志 (静态)"
     echo " 2) 实时跟踪日志 (Ctrl+C 退出)"
     local log_mode=""
-    read -p "请选择 [1-2, 默认 2]: " log_mode
+    read -p "请选择 [1-2, 默认 2]: " log_mode || return 0
     echo -e "${CYAN}📜 正在查看 ${container_label} 日志${NC}"
     case "${log_mode:-2}" in
         1) docker logs --tail 100 "$container_name" ;;
-        *) docker logs --tail 100 -f "$container_name" ;;
+        *)
+            trap ':' INT
+            docker logs --tail 100 -f "$container_name" || true
+            trap _signal_cleanup INT TERM HUP
+            echo ""
+            ;;
     esac
 }
 
@@ -817,6 +873,9 @@ clear_runtime_route_state() {
     PROXY_MODE=""
     SKIP_CADDY=""
     EXT_PORT=""
+    PANEL_PROXY_KIND=""
+    PANEL_PROXY_DIR=""
+    PANEL_PROXY_TARGET=""
 }
 
 persist_runtime_route_state() {
@@ -830,6 +889,9 @@ persist_runtime_route_state() {
     set_conf_var "PROXY_MODE" "\"$PROXY_MODE\""
     set_conf_var "SKIP_CADDY" "\"$SKIP_CADDY\""
     set_conf_var "EXT_PORT" "\"$EXT_PORT\""
+    set_conf_var "PANEL_PROXY_KIND" "\"$PANEL_PROXY_KIND\""
+    set_conf_var "PANEL_PROXY_DIR" "\"$PANEL_PROXY_DIR\""
+    set_conf_var "PANEL_PROXY_TARGET" "\"$PANEL_PROXY_TARGET\""
 }
 
 has_any_managed_deployment() {
@@ -872,6 +934,7 @@ wait_for_vaultwarden_ready() {
     local sleep_seconds="${2:-2}"
 
     while [ "$attempts" -lt "$max_attempts" ]; do
+        _refresh_docker_cache
         if probe_vaultwarden_http; then
             return 0
         fi
@@ -1242,7 +1305,7 @@ prompt_rclone_remote_name_for_manual_config() {
     while true; do
         echo -e "${YELLOW}💡 远程节点名称就是这份远程存储配置的“代号”。${NC}" >&2
         echo -e "${YELLOW}👉 后续在“选择当前启用的上传目标”时，您会看到这个名字，例如: r2_backup / webdav_nas / sftp_offsite${NC}" >&2
-        read -p "请输入远程节点名称 [仅支持字母/数字/._-，直接回车取消]: " remote_name
+        read -p "请输入远程节点名称 [仅支持字母/数字/._-，直接回车取消]: " remote_name || return 1
         [ -n "$remote_name" ] || return 1
 
         if ! validate_rclone_remote_name "$remote_name"; then
@@ -1283,15 +1346,20 @@ prompt_rclone_remote_name_for_manual_config() {
 obscure_rclone_password_if_present() {
     local raw_val="$1"
     local obscured=""
+    local status=0
 
     [ -n "$raw_val" ] || return 0
 
-    obscured=$(run_rclone_cli obscure "$raw_val" 2>/dev/null || true)
-    if [ -n "$obscured" ]; then
+    obscured=$(printf '%s\n' "$raw_val" | docker run --rm -i \
+        --entrypoint rclone \
+        ttionya/vaultwarden-backup:latest \
+        obscure - 2>/dev/null) || status=$?
+    obscured="${obscured%$'\r'}"
+    if [ "$status" -eq 0 ] && [ -n "$obscured" ]; then
         printf '%s\n' "$obscured"
-    else
-        printf '%s\n' "$raw_val"
+        return 0
     fi
+    return 1
 }
 
 write_manual_rclone_remote_with_preview() {
@@ -1334,7 +1402,7 @@ configure_manual_s3_remote() {
         echo -e "${RED}❌ access_key_id 不能为空。${NC}"
         return 1
     }
-    read -s -p "secret_access_key (输入不可见): " secret_access_key ; echo ""
+    read -r -s -p "secret_access_key (输入不可见): " secret_access_key ; echo ""
     [ -n "$secret_access_key" ] || {
         echo -e "${RED}❌ secret_access_key 不能为空。${NC}"
         return 1
@@ -1383,8 +1451,13 @@ configure_manual_webdav_remote() {
     read -p "vendor [默认 other，可填 nextcloud/owncloud/sharepoint/other]: " vendor
     vendor=${vendor:-other}
     read -p "用户名 [可留空]: " user_name
-    read -s -p "密码 (输入不可见，可留空): " password ; echo ""
-    obscured_password=$(obscure_rclone_password_if_present "$password")
+    read -r -s -p "密码 (输入不可见，可留空): " password ; echo ""
+    if [ -n "$password" ]; then
+        if ! obscured_password=$(obscure_rclone_password_if_present "$password"); then
+            echo -e "${RED}❌ 密码混淆失败，已取消写入以避免在 rclone.conf 中保存明文密码。${NC}"
+            return 1
+        fi
+    fi
 
     local lines=(
         "type = webdav"
@@ -1437,12 +1510,15 @@ configure_manual_sftp_remote() {
     read -p "请输入选项 [1, 2]: " auth_choice
     case "$auth_choice" in
         1)
-            read -s -p "密码 (输入不可见): " password ; echo ""
+            read -r -s -p "密码 (输入不可见): " password ; echo ""
             [ -n "$password" ] || {
                 echo -e "${RED}❌ 密码不能为空。${NC}"
                 return 1
             }
-            obscured_password=$(obscure_rclone_password_if_present "$password")
+            if ! obscured_password=$(obscure_rclone_password_if_present "$password"); then
+                echo -e "${RED}❌ 密码混淆失败，已取消写入以避免在 rclone.conf 中保存明文密码。${NC}"
+                return 1
+            fi
             ;;
         2)
             read -p "私钥文件路径 [如 /root/.ssh/id_rsa]: " key_file
@@ -1498,8 +1574,13 @@ configure_manual_ftp_remote() {
         return 1
     fi
     read -p "用户名 User [可留空]: " user_name
-    read -s -p "密码 (输入不可见，可留空): " password ; echo ""
-    obscured_password=$(obscure_rclone_password_if_present "$password")
+    read -r -s -p "密码 (输入不可见，可留空): " password ; echo ""
+    if [ -n "$password" ]; then
+        if ! obscured_password=$(obscure_rclone_password_if_present "$password"); then
+            echo -e "${RED}❌ 密码混淆失败，已取消写入以避免在 rclone.conf 中保存明文密码。${NC}"
+            return 1
+        fi
+    fi
     read -p "是否启用 TLS？(y/n, 默认n): " tls_choice
     if [[ "$tls_choice" == [yY]* ]]; then
         use_tls="true"
@@ -1531,7 +1612,7 @@ configure_manual_rclone_remote() {
         echo " 3) SFTP"
         echo " 4) FTP"
         echo -e "${YELLOW} q) 返回上一级${NC}"
-        read -p "请选择远程类型 [1-4, q]: " type_choice
+        read -p "请选择远程类型 [1-4, q]: " type_choice || return 1
 
         case "$type_choice" in
             1)
@@ -1991,7 +2072,7 @@ select_rclone_remote() {
     done
 
     while true; do
-        read -p "$prompt_text" choice < /dev/tty
+        read -p "$prompt_text" choice < /dev/tty || return 1
         [ -n "$choice" ] || return 1
         if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#remotes[@]}" ]; then
             printf '%s\n' "${remotes[$((choice-1))]}"
@@ -2095,8 +2176,13 @@ validate_backup_remote_targets_batch() {
     local output=""
     local status=0
     local docker_args=()
+    local extra_mounts=()
 
     [ "$#" -gt 0 ] || return 0
+
+    if [ -n "$_VW_BACKUP_ARCHIVES_DIR" ] && [ -d "$_VW_BACKUP_ARCHIVES_DIR" ]; then
+        extra_mounts+=(-v "$_VW_BACKUP_ARCHIVES_DIR:/vwp/backups")
+    fi
 
     for target in "$@"; do
         remote_name="${target%%:*}"
@@ -2106,6 +2192,7 @@ validate_backup_remote_targets_batch() {
 
     output=$(docker run --rm \
         -v "$_VW_BACKUP_CONFIG_DIR:/config" \
+        "${extra_mounts[@]}" \
         --entrypoint sh \
         ttionya/vaultwarden-backup:latest \
         -ec '
@@ -2189,6 +2276,8 @@ configure_backup_remote_targets() {
     local desired_targets=""
     local validate_remote_choice=""
     local previous_target_dir=""
+    local remote_type=""
+    local default_target_dir=""
 
     [ -f "$conf_file" ] || {
         echo -e "${RED}❌ 未检测到 rclone.conf，请先完成 Rclone 配置。${NC}"
@@ -2216,7 +2305,7 @@ configure_backup_remote_targets() {
     fi
 
     while true; do
-        read -p "请选择要启用的远程目标编号，可多选 (例: 1,2 或 1 2，直接回车取消): " remote_choice
+        read -p "请选择要启用的远程目标编号，可多选 (例: 1,2 或 1 2，直接回车取消): " remote_choice || return 2
         [ -n "$remote_choice" ] || return 2
 
         remote_choice=$(printf '%s' "$remote_choice" | tr ',' ' ')
@@ -2245,20 +2334,26 @@ configure_backup_remote_targets() {
     selected_targets=()
     for idx in "${selected_indexes[@]}"; do
         remote_name="${remotes[$((idx-1))]}"
+        remote_type=$(get_rclone_remote_option "$conf_file" "$remote_name" "type")
+        if [ "$remote_type" = "local" ]; then
+            default_target_dir="/vwp/backups/archive"
+        else
+            default_target_dir="/VaultBackup"
+        fi
         previous_target_dir=$(get_backup_remote_target_dir "$remote_name")
         if [ -n "$previous_target_dir" ]; then
-            read -p "远程目标 [$remote_name] 的备份目录 [回车用默认 /VaultBackup，输入 l 沿用上次: $previous_target_dir]: " target_dir
+            read -p "远程目标 [$remote_name] 的备份目录 [回车用默认 ${default_target_dir}，输入 l 沿用上次: $previous_target_dir]: " target_dir
             case "$target_dir" in
                 l|L)
                     target_dir="$previous_target_dir"
                     ;;
                 "")
-                    target_dir="/VaultBackup"
+                    target_dir="$default_target_dir"
                     ;;
             esac
         else
-            read -p "远程目标 [$remote_name] 的备份目录 [默认 /VaultBackup]: " target_dir
-            target_dir=${target_dir:-/VaultBackup}
+            read -p "远程目标 [$remote_name] 的备份目录 [默认 ${default_target_dir}]: " target_dir
+            target_dir=${target_dir:-$default_target_dir}
         fi
         if ! prompt_enable_s3_no_check_bucket "$conf_file" "$remote_name"; then
             echo -e "${YELLOW}👉 已取消本次远程目标更新，请先确认 rclone.conf 配置后再重试。${NC}"
@@ -2335,7 +2430,11 @@ run_official_restore_flow() {
         return 1
     fi
 
-    selected_name=$(basename "$selected_zip")
+    if [ -n "$_VW_BACKUP_ARCHIVES_DIR" ] && [[ "$selected_zip" == "$_VW_BACKUP_ARCHIVES_DIR/"* ]]; then
+        selected_name="${selected_zip#$_VW_BACKUP_ARCHIVES_DIR/}"
+    else
+        selected_name=$(basename "$selected_zip")
+    fi
     echo -e "${YELLOW}⚠️ 官方高级恢复将直接调用 vaultwarden-backup 镜像内建 restore 命令。${NC}"
     echo -e "${YELLOW}⚠️ 该流程会直接覆盖当前数据目录内容，适合排障或需要严格跟随上游恢复逻辑时使用。${NC}"
     read -p "是否继续恢复备份包 [$selected_name]？(y/n, 默认n): " restore_confirm
@@ -2359,7 +2458,8 @@ run_official_restore_flow() {
 
     echo -e "${YELLOW}正在尝试重新启动 Vaultwarden...${NC}"
     compose_start_service_dir "$_VW_APP_DIR" "$VW_CONTAINER_NAME"
-    probe_vaultwarden_http || restart_vaultwarden_service_apply >/dev/null 2>&1 || true
+    _refresh_docker_cache
+    probe_vaultwarden_http || { restart_vaultwarden_service_apply >/dev/null 2>&1 || true; _refresh_docker_cache; }
 
     if probe_vaultwarden_http; then
         echo -e "${GREEN}✅ 官方高级恢复已完成，Vaultwarden 已重新拉起并通过探活。${NC}"
@@ -2371,7 +2471,10 @@ run_official_restore_flow() {
 }
 
 cleanup_generated_files() {
-    rm -f "$CONF_FILE" /usr/local/bin/vw 2>/dev/null || true
+    rm -f "$CONF_FILE" 2>/dev/null || true
+    if [ "${VW_WEB_MODE:-0}" != "1" ]; then
+        rm -f /usr/local/bin/vw 2>/dev/null || true
+    fi
     if [ -n "$VW_DIR" ]; then
         rm -f \
             "$_VW_COMPOSE_FILE" \
@@ -2433,8 +2536,7 @@ prompt_remove_empty_parent_dir() {
 
 extract_domain_host() {
     local raw="$1"
-    raw="${raw#http://}"
-    raw="${raw#https://}"
+    raw=$(printf '%s' "$raw" | sed -E 's#^[Hh][Tt][Tt][Pp][Ss]?://##')
     raw="${raw%%/*}"
     echo "$raw"
 }
@@ -2502,7 +2604,7 @@ validate_non_negative_integer() {
 
 validate_timezone_input() {
     local tz="$1"
-    [[ "$tz" =~ ^[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)+$ ]]
+    [[ "$tz" == "UTC" || "$tz" =~ ^[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)+$ ]]
 }
 
 validate_docker_network_name() {
@@ -2595,15 +2697,14 @@ confirm_domain_dns_or_abort() {
 get_env_var() {
     local file="$1"
     local key="$2"
+    [ -n "$file" ] && [ -f "$file" ] || return 0
     # Form-managed dotenv values use literal quoting. Decode without executing them.
     local reader="$(dirname -- "${BASH_SOURCE[0]}")/web/manager.py"
     if [ -f "$reader" ]; then
         python3 "$reader" "$file" "$key"
         return $?
     fi
-    if [ -f "$file" ]; then
-        awk -F '=' -v k="$key" '$1 == k { sub(/^[^=]*=/, "", $0); print $0; exit }' "$file"
-    fi
+    awk -F '=' -v k="$key" '$1 == k { sub(/^[^=]*=/, "", $0); print $0; exit }' "$file"
 }
 
 delete_env_var() {
@@ -2681,17 +2782,79 @@ vw_caddy_block_end() {
     echo "# END VW_MANAGED $host"
 }
 
+_write_file_in_place() {
+    local tmp_file="$1"
+    local target_file="$2"
+    if [ -e "$target_file" ] && [ ! -L "$target_file" ]; then
+        cat "$tmp_file" > "$target_file" && rm -f "$tmp_file"
+    else
+        mv "$tmp_file" "$target_file"
+    fi
+}
+
+_caddyfile_is_empty() {
+    local caddy_file="$1"
+    [ -f "$caddy_file" ] || return 0
+    ! awk '{ line=$0; sub(/#.*/, "", line); if (line ~ /[^[:space:]]/) { found=1; exit } } END { exit !found }' "$caddy_file"
+}
+
 remove_caddy_managed_block() {
     local host="$1"
     local caddy_file="$CADDY_DIR/Caddyfile"
     local tmp_file
-    [ -f "$caddy_file" ] || return 0
+    local begin_marker=""
+    local end_marker=""
+    [ -n "$host" ] && [ -f "$caddy_file" ] || return 0
+    begin_marker="$(vw_caddy_block_begin "$host")"
+    end_marker="$(vw_caddy_block_end "$host")"
     tmp_file=$(mktemp "${caddy_file}.XXXXXX")
     _register_tmp_file "$tmp_file"
-    awk -v begin="$(vw_caddy_block_begin "$host")" -v end="$(vw_caddy_block_end "$host")" '
-        $0 == begin { skip=1; next }
-        $0 == end { skip=0; next }
-        skip != 1 { print }' "$caddy_file" > "$tmp_file" && mv "$tmp_file" "$caddy_file"
+    if grep -Fqx "$begin_marker" "$caddy_file" 2>/dev/null; then
+        awk -v begin="$begin_marker" -v end="$end_marker" '
+            $0 == begin { skip=1; next }
+            $0 == end { skip=0; next }
+            skip != 1 { print }' "$caddy_file" > "$tmp_file" && _write_file_in_place "$tmp_file" "$caddy_file"
+    else
+        awk -v host="$host" '
+            function brace_delta(s,    t, o, c) {
+                t = s
+                sub(/#.*/, "", t)
+                o = gsub(/\{/, "{", t)
+                c = gsub(/\}/, "}", t)
+                return o - c
+            }
+            BEGIN { depth=0; skip=0 }
+            {
+                if (skip == 1) {
+                    depth += brace_delta($0)
+                    if (depth <= 0) {
+                        depth = 0
+                        skip = 0
+                    }
+                    next
+                }
+                if (depth == 0) {
+                    line = $0
+                    sub(/#.*/, "", line)
+                    sub(/^[[:space:]]+/, "", line)
+                    sub(/[[:space:]]+$/, "", line)
+                    if (index(line, host) == 1) {
+                        rest = substr(line, length(host) + 1)
+                        if (rest ~ /^[[:space:]]*\{/) {
+                            d = brace_delta($0)
+                            if (d > 0) {
+                                depth = d
+                                skip = 1
+                            }
+                            next
+                        }
+                    }
+                }
+                depth += brace_delta($0)
+                if (depth < 0) depth = 0
+                print
+            }' "$caddy_file" > "$tmp_file" && _write_file_in_place "$tmp_file" "$caddy_file"
+    fi
 }
 
 write_caddy_managed_block() {
@@ -2786,9 +2949,7 @@ probe_vaultwarden_http() {
 }
 
 latest_backup_zip() {
-    [ -n "$VW_DIR" ] || return 0
-    [ -d "$_VW_BACKUP_ARCHIVES_DIR" ] || return 0
-    find "$_VW_BACKUP_ARCHIVES_DIR" -maxdepth 1 -type f -name '*.zip' -print 2>/dev/null | sort | tail -n 1
+    list_local_backup_zips | head -n 1
 }
 
 show_backup_remote_delivery_status() {
@@ -2802,9 +2963,14 @@ show_backup_remote_delivery_status() {
     local status=0
     local zip_entries=""
     local zip_count=0
+    local extra_mounts=()
 
     if ! backup_remote_configured; then
         return 0
+    fi
+
+    if [ -n "$_VW_BACKUP_ARCHIVES_DIR" ] && [ -d "$_VW_BACKUP_ARCHIVES_DIR" ]; then
+        extra_mounts+=(-v "$_VW_BACKUP_ARCHIVES_DIR:/vwp/backups")
     fi
 
     if [ -z "$latest_zip_path" ] || [ ! -f "$latest_zip_path" ]; then
@@ -2824,6 +2990,7 @@ show_backup_remote_delivery_status() {
 
         output=$(docker run --rm \
             -v "$_VW_BACKUP_CONFIG_DIR:/config" \
+            "${extra_mounts[@]}" \
             --entrypoint sh \
             ttionya/vaultwarden-backup:latest \
             -ec 'rclone lsf --files-only --config /config/rclone/rclone.conf "$1"' \
@@ -2840,13 +3007,13 @@ show_backup_remote_delivery_status() {
             continue
         fi
 
-        zip_entries=$(printf '%s\n' "$output" | grep -E '\.zip$' || true)
+        zip_entries=$(printf '%s\n' "$output" | grep -Ei '\.(zip|7z)$' || true)
         if [ -n "$zip_entries" ]; then
             zip_count=$(printf '%s\n' "$zip_entries" | awk 'NF { count++ } END { print count + 0 }')
             echo -e "${YELLOW}⚠️ [${remote_spec}] 目录可访问，但未发现本次最新备份 [${latest_zip_name}]。${NC}"
-            echo -e "${YELLOW}💡 当前目录中检测到 ${zip_count} 个其他 zip 文件。${NC}"
+            echo -e "${YELLOW}💡 当前目录中检测到 ${zip_count} 个其他 zip/7z 文件。${NC}"
         else
-            echo -e "${YELLOW}⚠️ [${remote_spec}] 目录可访问，但当前未发现任何 zip 文件。${NC}"
+            echo -e "${YELLOW}⚠️ [${remote_spec}] 目录可访问，但当前未发现任何 zip/7z 文件。${NC}"
         fi
     done < <(list_backup_remote_targets)
 
@@ -2858,6 +3025,23 @@ list_backup_archive_entries() {
     if [ -z "$archive" ] || [ ! -f "$archive" ]; then
         return 1
     fi
+    case "$archive" in
+        *.7z|*.7Z)
+            local sz_bin=""
+            if command -v 7z >/dev/null 2>&1; then
+                sz_bin="7z"
+            elif command -v 7zz >/dev/null 2>&1; then
+                sz_bin="7zz"
+            elif command -v 7za >/dev/null 2>&1; then
+                sz_bin="7za"
+            fi
+            if [ -n "$sz_bin" ]; then
+                "$sz_bin" l -ba -slt "$archive" 2>/dev/null | awk -F ' = ' '$1 == "Path" { print $2 }'
+                return $?
+            fi
+            return 1
+            ;;
+    esac
     if command -v unzip >/dev/null 2>&1; then
         unzip -Z1 "$archive" 2>/dev/null
         return $?
@@ -2872,7 +3056,27 @@ list_backup_archive_entries() {
 list_local_backup_zips() {
     [ -n "$VW_DIR" ] || return 0
     [ -d "$_VW_BACKUP_ARCHIVES_DIR" ] || return 0
-    find "$_VW_BACKUP_ARCHIVES_DIR" -maxdepth 1 -type f -name '*.zip' -print 2>/dev/null | sort -r
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$_VW_BACKUP_ARCHIVES_DIR" <<'PY' 2>/dev/null && return 0
+import os, sys
+root = sys.argv[1]
+items = []
+for dirpath, _, filenames in os.walk(root):
+    for name in filenames:
+        if name.lower().endswith(('.zip', '.7z')):
+            full = os.path.join(dirpath, name)
+            if not os.path.islink(full) and os.path.isfile(full):
+                try:
+                    mtime = os.path.getmtime(full)
+                except OSError:
+                    mtime = 0
+                items.append((mtime, full))
+items.sort(key=lambda item: (item[0], item[1]), reverse=True)
+for _, full in items:
+    print(full)
+PY
+    fi
+    find "$_VW_BACKUP_ARCHIVES_DIR" -type f \( -iname '*.zip' -o -iname '*.7z' \) -print 2>/dev/null | sort -r
 }
 
 format_backup_zip_label() {
@@ -2881,7 +3085,11 @@ format_backup_zip_label() {
     local file_size=""
     local file_mtime=""
 
-    file_name=$(basename "$archive")
+    if [ -n "$_VW_BACKUP_ARCHIVES_DIR" ] && [[ "$archive" == "$_VW_BACKUP_ARCHIVES_DIR/"* ]]; then
+        file_name="${archive#$_VW_BACKUP_ARCHIVES_DIR/}"
+    else
+        file_name=$(basename "$archive")
+    fi
     file_size=$(_file_size "$archive")
     file_mtime=$(_file_mtime "$archive")
 
@@ -2894,7 +3102,7 @@ select_local_backup_zip() {
     mapfile -t backups < <(list_local_backup_zips)
 
     if [ ${#backups[@]} -eq 0 ]; then
-        echo -e "${YELLOW}⚠️ 本地备份目录中未发现可用的 .zip 备份文件。${NC}" >&2
+        echo -e "${YELLOW}⚠️ 本地备份目录中未发现可用的 .zip / .7z 备份文件。${NC}" >&2
         return 1
     fi
 
@@ -2904,7 +3112,7 @@ select_local_backup_zip() {
     done
 
     while true; do
-        read -p "请选择要恢复的备份编号 [1-${#backups[@]}，直接回车取消]: " choice < /dev/tty
+        read -p "请选择要恢复的备份编号 [1-${#backups[@]}，直接回车取消]: " choice < /dev/tty || return 1
         if [ -z "$choice" ]; then
             return 1
         fi
@@ -2931,10 +3139,6 @@ restore_from_local_backup() {
 
     check_disk_space "$_VW_APP_DIR" 500
 
-    if ! ensure_unzip_available; then
-        return 1
-    fi
-
     if ! selected_zip=$(select_local_backup_zip); then
         echo -e "${YELLOW}👉 已取消自动恢复。${NC}"
         return 1
@@ -2944,7 +3148,22 @@ restore_from_local_backup() {
         return 1
     fi
 
-    read -s -p "请输入该备份包的解压密码 (直接回车取消): " backup_password ; echo ""
+    case "$selected_zip" in
+        *.7z|*.7Z)
+            if ! command -v 7z >/dev/null 2>&1 && ! command -v 7zz >/dev/null 2>&1 && ! command -v 7za >/dev/null 2>&1; then
+                echo -e "${RED}❌ 当前系统未安装 7z 工具（如 p7zip-full / 7zip），无法直接解压 .7z 备份包。${NC}"
+                echo -e "${YELLOW}👉 请先安装 7z 后重试，或改用「官方高级恢复」/ 网页面板恢复功能。${NC}"
+                return 1
+            fi
+            ;;
+        *)
+            if ! ensure_unzip_available; then
+                return 1
+            fi
+            ;;
+    esac
+
+    read -r -s -p "请输入该备份包的解压密码 (直接回车取消): " backup_password ; echo ""
     if [ -z "$backup_password" ]; then
         echo -e "${YELLOW}👉 已取消自动恢复。${NC}"
         return 1
@@ -3001,7 +3220,8 @@ restore_from_local_backup() {
     echo -e "${GREEN}✅ 备份文件已解压并覆盖到数据目录。${NC}"
     echo -e "${YELLOW}正在尝试重新启动 Vaultwarden...${NC}"
     compose_start_service_dir "$_VW_APP_DIR" "$VW_CONTAINER_NAME"
-    probe_vaultwarden_http || restart_vaultwarden_service_apply >/dev/null 2>&1 || true
+    _refresh_docker_cache
+    probe_vaultwarden_http || { restart_vaultwarden_service_apply >/dev/null 2>&1 || true; _refresh_docker_cache; }
 
     if probe_vaultwarden_http; then
         echo -e "${GREEN}🎉 自动恢复完成，Vaultwarden 已重新拉起并通过探活。${NC}"
@@ -3047,7 +3267,7 @@ show_backup_diagnostics() {
 
     latest_zip=$(latest_backup_zip)
     if [ -z "$latest_zip" ]; then
-        echo -e "${YELLOW}⚠️ 备份诊断：当前还没有发现任何 .zip 备份文件。${NC}"
+        echo -e "${YELLOW}⚠️ 备份诊断：当前还没有发现任何 .zip / .7z 备份文件。${NC}"
         echo -e "${YELLOW}👉 您可以先执行一次备份，或将历史备份包放入 $_VW_BACKUP_ARCHIVES_DIR/。${NC}"
         return 1
     fi
@@ -3057,7 +3277,14 @@ show_backup_diagnostics() {
     echo -e "${GREEN}最近备份文件:${NC} ${latest_zip}"
     entries=$(list_backup_archive_entries "$latest_zip" || true)
     if [ -z "$entries" ]; then
-        echo -e "${YELLOW}⚠️ 当前环境未安装 unzip/zipinfo，暂时无法展开查看压缩包内容。${NC}"
+        case "$latest_zip" in
+            *.7z|*.7Z)
+                echo -e "${YELLOW}⚠️ 当前环境未安装 7z 工具（或 .7z 文件头已加密），暂时无法展开查看压缩包内容。${NC}"
+                ;;
+            *)
+                echo -e "${YELLOW}⚠️ 当前环境未安装 unzip/zipinfo，暂时无法展开查看压缩包内容。${NC}"
+                ;;
+        esac
         return 0
     fi
 
@@ -3493,7 +3720,7 @@ generate_configs() {
             while true; do
                 echo -e "\n请选择 Vaultwarden 专属的 Docker 网络："
                 for i in "${!NETWORKS[@]}"; do echo "  $((i+1))) ${NETWORKS[$i]}"; done
-                read -p "输入编号、直接输入新网络名创建，或回车使用默认值 [$default_network]: " NET_INPUT
+                read -p "输入编号、直接输入新网络名创建，或回车使用默认值 [$default_network]: " NET_INPUT || return 1
 
                 if [ -z "$NET_INPUT" ]; then
                     net_choice="$default_network"
@@ -3538,9 +3765,10 @@ generate_configs() {
     echo -e "${YELLOW}👉 否则在首次部署阶段，可能会影响证书申请，或导致站点出现 ERR_TOO_MANY_REDIRECTS 重定向循环。${NC}"
     echo -e "${YELLOW}👉 等部署确认正常后，再按需重新开启代理模式。${NC}"
     while true; do
-        read -p "请输入准备绑定到 Vaultwarden 的域名 (如 bbb.aaa.com): " DOMAIN
+        read -p "请输入准备绑定到 Vaultwarden 的域名 (如 bbb.aaa.com): " DOMAIN || return 1
         DOMAIN=$(_trim "$DOMAIN")
         if validate_domain_input "$DOMAIN"; then
+            DOMAIN=$(extract_domain_host "$DOMAIN")
             break
         fi
         echo -e "${RED}❌ 域名格式不正确，请重新输入一个有效域名。${NC}"
@@ -3553,7 +3781,7 @@ generate_configs() {
     echo -e "\n${CYAN}步骤 2/3：配置管理员邮箱${NC}"
     echo -e "${YELLOW}💡 这里填写一个可用邮箱，后续可用于系统通知等配置。${NC}"
     while true; do
-        read -p "请输入管理员邮箱: " SERVER_ADMIN_EMAIL
+        read -p "请输入管理员邮箱: " SERVER_ADMIN_EMAIL || return 1
         SERVER_ADMIN_EMAIL=$(_trim "$SERVER_ADMIN_EMAIL")
         if validate_email "$SERVER_ADMIN_EMAIL"; then break; fi
     done
@@ -3561,9 +3789,11 @@ generate_configs() {
     echo -e "\n${CYAN}步骤 3/3：设置管理后台密码${NC}"
     echo -e "${CYAN}🛡️ 密码要求：至少 8 位，并同时包含大写字母、小写字母、数字和特殊符号。${NC}"
     while true; do
-        read -s -p "请输入 ADMIN_TOKEN（输入不可见）: " RAW_TOKEN ; echo ""
+        read -r -s -p "请输入 ADMIN_TOKEN（输入不可见）: " RAW_TOKEN || { echo ""; return 1; }
+        echo ""
         if validate_password "$RAW_TOKEN"; then
-            read -s -p "请再次输入确认 ADMIN_TOKEN: " RAW_TOKEN_CONFIRM ; echo ""
+            read -r -s -p "请再次输入确认 ADMIN_TOKEN: " RAW_TOKEN_CONFIRM || { echo ""; return 1; }
+            echo ""
             if [ "$RAW_TOKEN" == "$RAW_TOKEN_CONFIRM" ]; then
                 echo -e "${GREEN}✅ 管理后台密码校验通过。${NC}"
                 break
@@ -3615,24 +3845,24 @@ generate_configs() {
         echo -e "${YELLOW}👉 请检查 Docker 网络是否正常，然后重新执行步骤 1。${NC}"
         return 1
     fi
-    ESCAPED_TOKEN=$(echo "$ENCRYPTED_TOKEN" | sed 's/\$/\$\$/g')
+    ESCAPED_TOKEN=$(format_argon2_for_env "$ENCRYPTED_TOKEN")
 
-    cat <<EOF > "$_VW_ENV_FILE"
-TZ=Asia/Shanghai
-DOMAIN=https://$DOMAIN
-ADMIN_TOKEN=$ESCAPED_TOKEN
-SERVER_ADMIN_EMAIL=$SERVER_ADMIN_EMAIL
-SENDS_ALLOWED=false
-SIGNUPS_ALLOWED=$signups_allowed
-INVITATIONS_ALLOWED=true
-WEBSOCKET_ENABLED=true
-WEB_VAULT_ENABLED=true
-EMERGENCY_ACCESS_ALLOWED=true
-ENABLE_DB_WAL=true
-ADMIN_RATELIMIT_MAX_BURST=5
-ADMIN_RATELIMIT_SECONDS=60
-ADMIN_SESSION_LIFETIME=20
-EOF
+    : > "$_VW_ENV_FILE"
+    chmod 600 "$_VW_ENV_FILE" 2>/dev/null || true
+    set_env_var "$_VW_ENV_FILE" "TZ" "Asia/Shanghai"
+    set_env_var "$_VW_ENV_FILE" "DOMAIN" "https://$DOMAIN"
+    set_env_var "$_VW_ENV_FILE" "ADMIN_TOKEN" "$ESCAPED_TOKEN"
+    set_env_var "$_VW_ENV_FILE" "SERVER_ADMIN_EMAIL" "$SERVER_ADMIN_EMAIL"
+    set_env_var "$_VW_ENV_FILE" "SENDS_ALLOWED" "false"
+    set_env_var "$_VW_ENV_FILE" "SIGNUPS_ALLOWED" "$signups_allowed"
+    set_env_var "$_VW_ENV_FILE" "INVITATIONS_ALLOWED" "true"
+    set_env_var "$_VW_ENV_FILE" "ENABLE_WEBSOCKET" "true"
+    set_env_var "$_VW_ENV_FILE" "WEB_VAULT_ENABLED" "true"
+    set_env_var "$_VW_ENV_FILE" "EMERGENCY_ACCESS_ALLOWED" "true"
+    set_env_var "$_VW_ENV_FILE" "ENABLE_DB_WAL" "true"
+    set_env_var "$_VW_ENV_FILE" "ADMIN_RATELIMIT_MAX_BURST" "5"
+    set_env_var "$_VW_ENV_FILE" "ADMIN_RATELIMIT_SECONDS" "60"
+    set_env_var "$_VW_ENV_FILE" "ADMIN_SESSION_LIFETIME" "20"
     chmod 600 "$_VW_ENV_FILE" 2>/dev/null || true
 
     # ==========================================
@@ -3718,9 +3948,11 @@ setup_backup_service() {
     echo -e "\n${CYAN}步骤 1/4：设置备份压缩包密码${NC}"
     echo -e "${YELLOW}💡 这个密码会用于加密生成的备份压缩包，恢复时也需要用到，请妥善保管。${NC}"
     while true; do
-        read -s -p "请输入备份压缩包密码（输入不可见）: " zip_pw ; echo ""
+        read -r -s -p "请输入备份压缩包密码（输入不可见）: " zip_pw || { echo ""; return 1; }
+        echo ""
         if validate_password "$zip_pw"; then
-            read -s -p "请再次输入确认备份密码: " zip_pw_confirm ; echo ""
+            read -r -s -p "请再次输入确认备份密码: " zip_pw_confirm || { echo ""; return 1; }
+            echo ""
             if [ "$zip_pw" == "$zip_pw_confirm" ]; then
                 echo -e "${GREEN}✅ 备份压缩包密码校验通过。${NC}"
                 break
@@ -3753,7 +3985,7 @@ setup_backup_service() {
         3) cron_expr="0 */6 * * *" ;;
         4)
             while true; do
-                read -p "请输入自定义 CRON 表达式: " cron_expr
+                read -p "请输入自定义 CRON 表达式: " cron_expr || return 1
                 if [ -z "$cron_expr" ]; then
                     cron_expr="0 3 * * *"
                     echo -e "${YELLOW}💡 未输入，已使用默认值: $cron_expr${NC}"
@@ -3780,20 +4012,39 @@ setup_backup_service() {
 
     mkdir -p "$_VW_BACKUP_ARCHIVES_DIR" "$_VW_BACKUP_CONFIG_DIR/rclone"
 
-    cat <<EOF > "$_BACKUP_ENV_FILE"
-RCLONE_REMOTE_NAME=BitwardenBackup
-RCLONE_REMOTE_DIR=/VaultBackup
-CRON=$cron_expr
-ZIP_PASSWORD=$zip_pw
-BACKUP_KEEP_DAYS=$keep_days
-TIMEZONE=$backup_timezone
-EOF
-    chmod 600 "$_BACKUP_ENV_FILE" 2>/dev/null || true
-
+    local init_remote_name="BitwardenBackup"
+    local init_remote_dir="/VaultBackup"
     local backup_mount_dest="/bitwarden/backup"
     if [ "${VW_WEB_MODE:-0}" = "1" ]; then
         backup_mount_dest="/vwp/backups"
+        if [ ! -f "$_VW_BACKUP_RCLONE_CONF" ] || ! grep -q '[^[:space:]]' "$_VW_BACKUP_RCLONE_CONF" 2>/dev/null; then
+            printf '[BitwardenBackup]\ntype = local\n' > "$_VW_BACKUP_RCLONE_CONF"
+            chmod 600 "$_VW_BACKUP_RCLONE_CONF" 2>/dev/null || true
+            init_remote_dir="/vwp/backups/archive"
+        elif rclone_remote_section_exists "$_VW_BACKUP_RCLONE_CONF" "BitwardenBackup"; then
+            local existing_bw_type=""
+            existing_bw_type=$(get_rclone_remote_option "$_VW_BACKUP_RCLONE_CONF" "BitwardenBackup" "type")
+            if [ "$existing_bw_type" = "local" ]; then
+                init_remote_dir="/vwp/backups/archive"
+            fi
+        else
+            cp "$_VW_BACKUP_RCLONE_CONF" "${_VW_BACKUP_RCLONE_CONF}.panel-backup" 2>/dev/null || true
+            chmod 600 "${_VW_BACKUP_RCLONE_CONF}.panel-backup" 2>/dev/null || true
+            printf '\n[BitwardenBackup]\ntype = local\n' >> "$_VW_BACKUP_RCLONE_CONF"
+            chmod 600 "$_VW_BACKUP_RCLONE_CONF" 2>/dev/null || true
+            init_remote_dir="/vwp/backups/archive"
+        fi
     fi
+
+    : > "$_BACKUP_ENV_FILE"
+    chmod 600 "$_BACKUP_ENV_FILE" 2>/dev/null || true
+    set_env_var "$_BACKUP_ENV_FILE" "RCLONE_REMOTE_NAME" "$init_remote_name"
+    set_env_var "$_BACKUP_ENV_FILE" "RCLONE_REMOTE_DIR" "$init_remote_dir"
+    set_env_var "$_BACKUP_ENV_FILE" "CRON" "$cron_expr"
+    set_env_var "$_BACKUP_ENV_FILE" "ZIP_PASSWORD" "$zip_pw"
+    set_env_var "$_BACKUP_ENV_FILE" "BACKUP_KEEP_DAYS" "$keep_days"
+    set_env_var "$_BACKUP_ENV_FILE" "TIMEZONE" "$backup_timezone"
+    chmod 600 "$_BACKUP_ENV_FILE" 2>/dev/null || true
 
     cat <<EOF > "$_VW_BACKUP_COMPOSE_FILE"
 services:
@@ -3807,6 +4058,9 @@ services:
       - ../vaultwarden/data:/bitwarden/data:ro
       - ./backups:${backup_mount_dest}
       - ./vw-backup-config:/config
+EOF
+    if [ -n "$DOCKER_NET" ]; then
+        cat <<EOF >> "$_VW_BACKUP_COMPOSE_FILE"
     networks:
       - $DOCKER_NET
 
@@ -3814,14 +4068,24 @@ networks:
   $DOCKER_NET:
     external: true
 EOF
+    fi
 
     BACKUP_MODE="local"
-    BACKUP_REMOTE_TARGETS=""
+    if [ "${VW_WEB_MODE:-0}" = "1" ]; then
+        BACKUP_REMOTE_TARGETS="${init_remote_name}:${init_remote_dir}"
+    else
+        BACKUP_REMOTE_TARGETS=""
+    fi
     set_conf_var "BACKUP_MODE" "\"$BACKUP_MODE\""
     set_conf_var "BACKUP_REMOTE_TARGETS" "\"$BACKUP_REMOTE_TARGETS\""
     echo -e "${GREEN}✅ 备份服务基础配置已生成完成。${NC}"
-    echo -e "${YELLOW}👉 下一步请继续执行步骤 3，完成 Rclone 远程存储配置。${NC}"
-    echo -e "${YELLOW}👉 等远程存储配置完成后，再回来启动备份服务。${NC}"
+    if [ "${VW_WEB_MODE:-0}" = "1" ] && [ "$init_remote_dir" = "/vwp/backups/archive" ]; then
+        echo -e "${YELLOW}👉 已初始化本地备份目标 [${init_remote_name}:${init_remote_dir}]，您现在可以直接执行步骤 6 启动本地备份。${NC}"
+        echo -e "${YELLOW}👉 如需同步到远程云盘/对象存储，可执行步骤 3 配置 Rclone 远程目标。${NC}"
+    else
+        echo -e "${YELLOW}👉 下一步请继续执行步骤 3，完成 Rclone 远程存储配置。${NC}"
+        echo -e "${YELLOW}👉 等远程存储配置完成后，再回来启动备份服务。${NC}"
+    fi
 }
 
 # 3. Rclone 配置
@@ -3861,15 +4125,15 @@ configure_rclone() {
 
         show_rclone_config_entry_menu
         if [ "$authorized_count" -gt 0 ]; then
-            read -p "请选择操作 [1, 2, 3, 4, q]: " entry_choice
+            read -p "请选择操作 [1, 2, 3, 4, q]: " entry_choice || return 1
         else
-            read -p "请选择操作 [1, 3, q]: " entry_choice
+            read -p "请选择操作 [1, 3, q]: " entry_choice || return 1
         fi
         case "$entry_choice" in
             1)
                 while true; do
                     show_rclone_remote_management_menu
-                    read -p "请选择操作 [1, 2, 3, q]: " submenu_choice
+                    read -p "请选择操作 [1, 2, 3, q]: " submenu_choice || break
                     case "$submenu_choice" in
                         1)
                             echo -e "${YELLOW}💡 完成远程节点调整后，请在 Rclone 界面输入 q 退出；返回后会回到当前配置入口菜单。${NC}"
@@ -3936,7 +4200,7 @@ configure_rclone() {
                 fi
                 while true; do
                     show_rclone_capability_menu
-                    read -p "请选择操作 [1, 2, q]: " submenu_choice
+                    read -p "请选择操作 [1, 2, q]: " submenu_choice || break
                     case "$submenu_choice" in
                         1)
                             show_rclone_remote_userinfo "$CONF_FILE_RC" || true
@@ -4006,7 +4270,8 @@ start_core_service() {
         reload_caddy_runtime || true
     fi
     echo -e "${YELLOW}正在等待 Vaultwarden 完成启动探活，请稍候...${NC}"
-    if wait_for_vaultwarden_ready 12 2 && show_runtime_health; then
+    _refresh_docker_cache
+    if wait_for_vaultwarden_ready 12 2 && { _refresh_docker_cache; show_runtime_health; }; then
         echo -e "${GREEN}🎉 主服务已启动，最新配置已加载。${NC}"
         echo -e "${YELLOW}👉 您现在可以继续查看访问信息，或进入后续功能配置。${NC}"
     else
@@ -4022,6 +4287,7 @@ stop_core_service() {
     fi
 
     echo -e "${GREEN}===> 步骤 5: 停止主服务 <===${NC}"
+    _refresh_docker_cache
     if ! service_running "$VW_CONTAINER_NAME"; then
         echo -e "${YELLOW}💡 Vaultwarden 主服务当前未运行，无需停止。${NC}"
         return 0
@@ -4029,6 +4295,7 @@ stop_core_service() {
 
     cd "$_VW_APP_DIR" || { echo -e "${RED}❌ 主服务目录不存在${NC}"; return 1; }
     compose_stop_service_dir "$_VW_APP_DIR" "$VW_CONTAINER_NAME"
+    _refresh_docker_cache
 
     if service_running "$VW_CONTAINER_NAME"; then
         echo -e "${YELLOW}⚠️ 已执行停止命令，但 Vaultwarden 容器仍在运行，请查看日志进一步确认。${NC}"
@@ -4052,6 +4319,7 @@ start_backup_service() {
 
     check_disk_space "$_VW_APP_DIR" 500
 
+    _refresh_docker_cache
     if ! service_running "$VW_CONTAINER_NAME"; then
         echo -e "${YELLOW}💡 检测到主服务当前未运行，脚本会先帮您启动主服务。${NC}"
         start_core_service
@@ -4063,6 +4331,7 @@ start_backup_service() {
     cd "$_VW_BACKUP_DIR" || { echo -e "${RED}❌ 备份服务目录不存在${NC}"; return 1; }
     compose_up_force_recreate_dir "$_VW_BACKUP_DIR"
     sleep 3
+    _refresh_docker_cache
     sync_backup_mode_state
     if service_running "$VW_BACKUP_CONTAINER_NAME"; then
         echo -e "${GREEN}🎉 备份服务已启动。${NC}"
@@ -4081,6 +4350,7 @@ stop_backup_service() {
     fi
 
     echo -e "${GREEN}===> 步骤 7: 停止备份服务 <===${NC}"
+    _refresh_docker_cache
     if ! service_running "$VW_BACKUP_CONTAINER_NAME"; then
         echo -e "${YELLOW}💡 备份服务当前未运行，无需停止。${NC}"
         return 0
@@ -4088,6 +4358,7 @@ stop_backup_service() {
 
     cd "$_VW_BACKUP_DIR" || { echo -e "${RED}❌ 备份服务目录不存在${NC}"; return 1; }
     compose_stop_service_dir "$_VW_BACKUP_DIR" "backup"
+    _refresh_docker_cache
     sync_backup_mode_state
 
     if service_running "$VW_BACKUP_CONTAINER_NAME"; then
@@ -4117,10 +4388,19 @@ update_services() {
     compose_up_remove_orphans_dir "$_VW_APP_DIR"
     
     if [ -f "$_VW_BACKUP_COMPOSE_FILE" ]; then
+        _refresh_docker_cache
+        local backup_was_running="false"
+        service_running "$VW_BACKUP_CONTAINER_NAME" && backup_was_running="true"
         compose_pull_dir "$_VW_BACKUP_DIR" > /dev/null 2>&1 &
         _spinner $!
         wait $! 2>/dev/null || true
-        compose_up_remove_orphans_dir "$_VW_BACKUP_DIR" 2>/dev/null || true
+        local targets_disabled=""
+        targets_disabled=$(get_env_var "$_BACKUP_ENV_FILE" "VW_PANEL_TARGETS_DISABLED" 2>/dev/null)
+        if [ "$backup_was_running" = "true" ] && [ "$targets_disabled" != "true" ] && [ "$(count_backup_remote_targets)" -gt 0 ]; then
+            compose_up_remove_orphans_dir "$_VW_BACKUP_DIR" 2>/dev/null || true
+        else
+            echo -e "${YELLOW}💡 备份服务镜像已拉取；因备份服务当前未运行或未启用有效目标，保持停止状态。${NC}"
+        fi
     fi
 
     if [ "$PROXY_MODE" == "caddy" ] && [ -n "$CADDY_DIR" ]; then
@@ -4133,6 +4413,7 @@ update_services() {
     
     echo -e "${YELLOW}正在清理废弃的旧版本镜像以释放空间...${NC}"
     docker image prune -f 2>/dev/null || true
+    _refresh_docker_cache
     if show_runtime_health; then
         echo -e "${GREEN}🎉 升级完成！您的私有云已是最新版本！${NC}"
     else
@@ -4221,7 +4502,8 @@ modify_core_config() {
         _cur_signups=$(get_env_var "$_vw_env" "SIGNUPS_ALLOWED" 2>/dev/null)
         _cur_invitations=$(get_env_var "$_vw_env" "INVITATIONS_ALLOWED" 2>/dev/null)
         _cur_sends=$(get_env_var "$_vw_env" "SENDS_ALLOWED" 2>/dev/null)
-        _cur_ws=$(get_env_var "$_vw_env" "WEBSOCKET_ENABLED" 2>/dev/null)
+        _cur_ws=$(get_env_var "$_vw_env" "ENABLE_WEBSOCKET" 2>/dev/null)
+        [ -z "$_cur_ws" ] && _cur_ws=$(get_env_var "$_vw_env" "WEBSOCKET_ENABLED" 2>/dev/null)
         _cur_webvault=$(get_env_var "$_vw_env" "WEB_VAULT_ENABLED" 2>/dev/null)
         _cur_emergency=$(get_env_var "$_vw_env" "EMERGENCY_ACCESS_ALLOWED" 2>/dev/null)
         _cur_wal=$(get_env_var "$_vw_env" "ENABLE_DB_WAL" 2>/dev/null)
@@ -4250,7 +4532,7 @@ modify_core_config() {
         echo -e " 4) SIGNUPS_ALLOWED (是否允许新用户注册)     ${YELLOW}[当前: ${_cur_signups:-未设置}]${NC}"
         echo -e " 5) INVITATIONS_ALLOWED (是否允许邀请注册)   ${YELLOW}[当前: ${_cur_invitations:-未设置}]${NC}"
         echo -e " 6) SENDS_ALLOWED (开启 Send 文本/文件分享)  ${YELLOW}[当前: ${_cur_sends:-未设置}]${NC}"
-        echo -e " 7) WEBSOCKET_ENABLED (开启 WebSocket)       ${YELLOW}[当前: ${_cur_ws:-未设置}]${NC}"
+        echo -e " 7) ENABLE_WEBSOCKET (开启 WebSocket)        ${YELLOW}[当前: ${_cur_ws:-未设置}]${NC}"
         echo -e " 8) WEB_VAULT_ENABLED (开启网页端访问)       ${YELLOW}[当前: ${_cur_webvault:-未设置}]${NC}"
         echo -e " 9) EMERGENCY_ACCESS_ALLOWED (开启紧急访问)  ${YELLOW}[当前: ${_cur_emergency:-未设置}]${NC}"
         echo -e "10) ENABLE_DB_WAL (开启数据库 WAL)           ${YELLOW}[当前: ${_cur_wal:-未设置}]${NC}"
@@ -4261,7 +4543,7 @@ modify_core_config() {
         echo -e "${GREEN}15) 📧 配置 SMTP 邮件服务 (组合向导)${NC}"
         echo -e "${GREEN}16) 📱 配置官方 Push 推送${NC}"
         echo -e "${YELLOW} q) 返回主菜单${NC}"
-        read -p "请输入要修改的配置项编号: " conf_choice
+        read -p "请输入要修改的配置项编号: " conf_choice || break
 
         if [[ "$conf_choice" == "q" || "$conf_choice" == "Q" ]]; then break; fi
 
@@ -4293,7 +4575,7 @@ modify_core_config() {
             4) key="SIGNUPS_ALLOWED"; target_file="$_VW_ENV_FILE"; val=$(_ask_bool "是否允许新用户注册?") ;;
             5) key="INVITATIONS_ALLOWED"; target_file="$_VW_ENV_FILE"; val=$(_ask_bool "是否允许邀请注册?") ;;
             6) key="SENDS_ALLOWED"; target_file="$_VW_ENV_FILE"; val=$(_ask_bool "是否开启 Send 文本/文件分享功能?") ;;
-            7) key="WEBSOCKET_ENABLED"; target_file="$_VW_ENV_FILE"; val=$(_ask_bool "是否开启 WebSocket 实时同步?") ;;
+            7) key="ENABLE_WEBSOCKET"; target_file="$_VW_ENV_FILE"; val=$(_ask_bool "是否开启 WebSocket 实时同步?") ;;
             8) key="WEB_VAULT_ENABLED"; target_file="$_VW_ENV_FILE"; val=$(_ask_bool "是否允许访问 Web 网页端?") ;;
             9) key="EMERGENCY_ACCESS_ALLOWED"; target_file="$_VW_ENV_FILE"; val=$(_ask_bool "是否开启紧急访问功能?") ;;
             10) key="ENABLE_DB_WAL"; target_file="$_VW_ENV_FILE"; val=$(_ask_bool "是否开启 SQLite WAL 性能优化?") ;;
@@ -4308,7 +4590,7 @@ modify_core_config() {
                 read -p "SMTP_PORT (通常为 465 或 587, 回车跳过): " smtp_port
                 read -p "SMTP_SECURITY (通常为 force_tls 或 starttls, 回车跳过): " smtp_security
                 read -p "SMTP_USERNAME (邮箱账号, 回车跳过): " smtp_username
-                read -s -p "SMTP_PASSWORD (授权码/密码, 不可见, 回车跳过): " smtp_password ; echo ""
+                read -r -s -p "SMTP_PASSWORD (授权码/密码, 不可见, 回车跳过): " smtp_password ; echo ""
 
                 local smtp_updated=false
                 local _vw_env_smtp="$_VW_ENV_FILE"
@@ -4373,11 +4655,13 @@ modify_core_config() {
             
             while true; do
                 echo -e "\n${CYAN}🛡️ 企业级要求：8位以上 + 大写 + 小写 + 数字 + 特殊符号${NC}"
-                read -s -p "输入新后台密码 (直接回车取消): " RAW_TOKEN ; echo ""
+                read -r -s -p "输入新后台密码 (直接回车取消): " RAW_TOKEN || { echo ""; val=""; break; }
+                echo ""
                 if [ -z "$RAW_TOKEN" ]; then val=""; break; fi
                 
                 if validate_password "$RAW_TOKEN"; then
-                    read -s -p "再次输入确认新密码: " RAW_TOKEN_CONFIRM ; echo ""
+                    read -r -s -p "再次输入确认新密码: " RAW_TOKEN_CONFIRM || { echo ""; val=""; break; }
+                    echo ""
                     if [ "$RAW_TOKEN" == "$RAW_TOKEN_CONFIRM" ]; then
                         echo -e "${YELLOW}正在通过无感沙箱生成哈希...${NC}"
                         ENCRYPTED_TOKEN=$(hash_admin_token_with_docker "$RAW_TOKEN" || true)
@@ -4425,7 +4709,7 @@ modify_core_config() {
 
             if [ "$PANEL_PROXY_KIND" == "npm" ] || [ "$PANEL_PROXY_KIND" == "nginx" ]; then
                 echo -e "${YELLOW}💡 当前服务使用网页面板托管的 $(_proxy_kind_label "$PANEL_PROXY_KIND") 反向代理。${NC}"
-                echo -e "${GREEN}👉 核心域名已写入 vaultwarden.env；请前往网页面板「基础与配置」点击“应用配置”同步更新代理规则与证书。${NC}"
+                echo -e "${GREEN}👉 核心域名已写入 vaultwarden.env；请前往网页面板「密码库配置」，先点击「保存基本信息」重新生成代理配置，再点击「应用配置」同步更新代理规则与证书。${NC}"
             elif [ "$PROXY_MODE" == "docker_ext" ]; then
                 echo -e "${YELLOW}💡 当前服务处于【纯内网容器桥接模式】。${NC}"
                 echo -e "${GREEN}👉 核心配置已更新。请务必前往您的外部反代面板 (如 1Panel/NPM)，将反代域名同步修改为: ${NEW_DOMAIN}，目标地址保持 http://vaultwarden:80 不变。${NC}"
@@ -4447,6 +4731,9 @@ modify_core_config() {
             fi
         elif [ "$key" == "TIMEZONE" ]; then
             set_env_var "$_VW_ENV_FILE" "TZ" "$val"
+        elif [ "$key" == "ENABLE_WEBSOCKET" ]; then
+            set_env_var "$target_file" "ENABLE_WEBSOCKET" "$val"
+            delete_env_var "$target_file" "WEBSOCKET_ENABLED"
         else
             set_env_var "$target_file" "$key" "$val"
         fi
@@ -4510,7 +4797,7 @@ modify_backup_config() {
             echo -e "    ${YELLOW}📅 当前备份计划: ${_cur_cron}${NC}"
         fi
         echo -e "${YELLOW} q) 返回主菜单${NC}"
-        read -p "请输入要修改的配置项编号: " conf_choice
+        read -p "请输入要修改的配置项编号: " conf_choice || break
 
         if [[ "$conf_choice" == "q" || "$conf_choice" == "Q" ]]; then break; fi
 
@@ -4520,7 +4807,7 @@ modify_backup_config() {
         case $conf_choice in
             1)
                 key="ZIP_PASSWORD"
-                read -s -p "新备份压缩包密码 (盲打，直接回车取消): " val ; echo ""
+                read -r -s -p "新备份压缩包密码 (盲打，直接回车取消): " val ; echo ""
                 if [ -n "$val" ]; then validate_password "$val" || val=""; fi
                 ;;
             2)
@@ -4604,13 +4891,13 @@ setup_push() {
         echo -e "\n 1) ➕ 新增或修改 Push 凭证"
         echo -e " 2) 🗑️  一键关闭并删除 Push 配置"
         echo -e "${YELLOW} q) 返回主菜单${NC}"
-        read -p "请选择操作 [1, 2, q]: " push_choice
+        read -p "请选择操作 [1, 2, q]: " push_choice || break
 
         case $push_choice in
             1)
                 read -p "请输入 PUSH_INSTALLATION_ID (直接回车取消): " PUSH_ID
                 if [ -z "$PUSH_ID" ]; then continue; fi
-                read -s -p "请输入 PUSH_INSTALLATION_KEY (直接回车取消): " PUSH_KEY ; echo ""
+                read -r -s -p "请输入 PUSH_INSTALLATION_KEY (直接回车取消): " PUSH_KEY ; echo ""
                 if [ -z "$PUSH_KEY" ]; then continue; fi
                 
                 cd "$_VW_APP_DIR" || { echo -e "${RED}❌ 主服务目录不存在${NC}"; continue; }
@@ -4738,9 +5025,25 @@ test_backup_mail_notification() {
         return 1
     fi
 
+    local reader=""
+    local env_tmp=""
+    local env_arg="$_BACKUP_ENV_FILE"
+    reader="$(dirname -- "${BASH_SOURCE[0]}")/web/manager.py"
+    if [ -f "$reader" ]; then
+        env_tmp=$(mktemp "${_BACKUP_ENV_FILE}.mailtest.XXXXXX")
+        chmod 600 "$env_tmp" 2>/dev/null || true
+        _register_tmp_file "$env_tmp"
+        if ! python3 "$reader" --export-env "$_BACKUP_ENV_FILE" > "$env_tmp"; then
+            rm -f "$env_tmp"
+            echo -e "${RED}❌ 导出备份环境变量失败，无法发送测试邮件。${NC}"
+            return 1
+        fi
+        env_arg="$env_tmp"
+    fi
+
     echo -e "${YELLOW}正在向 [$test_mail_to] 发送测试邮件，请稍候...${NC}"
     test_output=$(docker run --rm \
-        --env-file <(python3 "$(dirname -- "${BASH_SOURCE[0]}")/web/manager.py" --export-env "$_BACKUP_ENV_FILE") \
+        --env-file "$env_arg" \
         --entrypoint sh \
         ttionya/vaultwarden-backup:latest \
         -ec '
@@ -4759,8 +5062,9 @@ test_backup_mail_notification() {
 
             subject="Vaultwarden Backup Test Mail"
             body="This is a test message from vaultwarden-backup."
-            printf "%s\n" "$body" | sh -c "exec s-nail $MAIL_SMTP_VARIABLES -s \"$subject\" \"$MAIL_TO\""
+            printf "%s\n" "$body" | sh -c "exec s-nail $MAIL_SMTP_VARIABLES -s \"\$1\" \"\$2\"" sh "$subject" "$MAIL_TO"
         ' 2>&1) || test_status=$?
+    [ -n "$env_tmp" ] && rm -f "$env_tmp"
 
     if [ "$test_status" -ne 0 ]; then
         echo -e "${RED}❌ 测试邮件发送失败。${NC}"
@@ -4808,7 +5112,7 @@ configure_backup_mail_notifications() {
         echo " 2) 发送测试邮件"
         echo " 3) 关闭并清理 Mail 通知"
         echo -e "${YELLOW} q) 返回上一级${NC}"
-        read -p "请选择操作 [1, 2, 3, q]: " mail_choice
+        read -p "请选择操作 [1, 2, 3, q]: " mail_choice || break
 
         case "$mail_choice" in
             1)
@@ -4826,7 +5130,7 @@ configure_backup_mail_notifications() {
                 fi
 
                 while true; do
-                    read -p "收件邮箱 MAIL_TO [用于接收通知，可填 yourname@gmail.com]: " mail_to
+                    read -p "收件邮箱 MAIL_TO [用于接收通知，可填 yourname@gmail.com]: " mail_to || return 1
                     if validate_email "$mail_to"; then
                         break
                     fi
@@ -4867,7 +5171,7 @@ configure_backup_mail_notifications() {
                 fi
 
                 while true; do
-                    read -p "发件邮箱 From [Gmail 通常填您自己的 Gmail 地址]: " smtp_from
+                    read -p "发件邮箱 From [Gmail 通常填您自己的 Gmail 地址]: " smtp_from || return 1
                     if validate_email "$smtp_from"; then
                         break
                     fi
@@ -4876,7 +5180,7 @@ configure_backup_mail_notifications() {
                 read -p "SMTP 登录用户名 [默认与发件邮箱相同；Gmail 通常也是完整邮箱地址]: " smtp_user
                 smtp_user=${smtp_user:-$smtp_from}
 
-                read -s -p "SMTP 登录密码 / 授权码 (输入不可见；Gmail 请填应用专用密码): " smtp_password ; echo ""
+                read -r -s -p "SMTP 登录密码 / 授权码 (输入不可见；Gmail 请填应用专用密码): " smtp_password ; echo ""
                 if [ -z "$smtp_password" ]; then
                     echo -e "${RED}❌ SMTP 密码不能为空。${NC}"
                     continue
@@ -5122,7 +5426,7 @@ restore_guide() {
             echo -e " 1) 本地自动恢复（推荐）"
             echo -e " 2) 官方高级恢复（严格跟随上游 restore 逻辑）"
             echo -e " q) 跳过自动恢复助手，继续查看手动恢复说明"
-            read -p "请选择恢复方式 [1, 2, q]: " restore_mode
+            read -p "请选择恢复方式 [1, 2, q]: " restore_mode || break
 
             case "$restore_mode" in
                 1)
@@ -5218,7 +5522,7 @@ uninstall_core_service() {
 
             remove_caddy_managed_block "$domain"
 
-            if [ "$(count_caddy_managed_blocks)" -eq 0 ] && [ "$CADDY_EXISTS" = "false" ] && [ -f "$CADDY_DIR/docker-compose.yml" ]; then
+            if [ "$(count_caddy_managed_blocks)" -eq 0 ] && _caddyfile_is_empty "$CADDY_FILE" && [ "$CADDY_EXISTS" = "false" ] && [ -f "$CADDY_DIR/docker-compose.yml" ]; then
                 echo -e "${YELLOW}🔍 检测到内置 Caddy 当前已无任何有效配置站点。${NC}"
                 echo -e "${YELLOW}正在连同 Caddy 容器一并彻底物理销毁...${NC}"
                 compose_down_dir "$CADDY_DIR" -v
@@ -5243,12 +5547,33 @@ uninstall_core_service() {
     fi
 
     if [ -n "$PANEL_PROXY_KIND" ] && [ -n "$PANEL_PROXY_DIR" ] && [ -d "$PANEL_PROXY_DIR" ]; then
-        echo -e "${YELLOW}正在清理网页面板托管的 $(_proxy_kind_label "$PANEL_PROXY_KIND") 反代服务...${NC}"
-        if [ -f "$PANEL_PROXY_DIR/docker-compose.yml" ]; then
-            compose_down_dir "$PANEL_PROXY_DIR" -v
+        local remove_panel_proxy=""
+        local proxy_label=""
+        proxy_label=$(_proxy_kind_label "$PANEL_PROXY_KIND")
+        echo -e "${YELLOW}⚠️ 检测到网页面板托管的 ${proxy_label} 反代服务（目录: ${PANEL_PROXY_DIR}）。${NC}"
+        if [ -f /var/lib/vw-panel/panel.json ] && grep -Eq '"protected"[[:space:]]*:[[:space:]]*true' /var/lib/vw-panel/panel.json 2>/dev/null; then
+            echo -e "${RED}🚨 强警告：检测到网页面板已启用公网直连保护 (\"protected\": true)！${NC}"
+            echo -e "${RED}🚨 若面板依赖此反代，直接卸载可能导致无法访问面板，请先执行: sudo vwp public${NC}"
         fi
-        cd / && rm -rf "$PANEL_PROXY_DIR"
-        echo -e "${GREEN}✅ 面板托管反代已清理。${NC}"
+        read -r -p "是否同时卸载网页面板托管的 NPM/Nginx 反代服务？若面板或其他站点依赖它请选 n！(y/n, 默认n): " remove_panel_proxy || remove_panel_proxy=""
+        if [[ "$remove_panel_proxy" == [yY]* ]]; then
+            echo -e "${YELLOW}正在清理网页面板托管的 ${proxy_label} 反代服务...${NC}"
+            if [ -f "$PANEL_PROXY_DIR/docker-compose.yml" ]; then
+                compose_down_dir "$PANEL_PROXY_DIR" -v
+            fi
+            cd / && rm -rf "$PANEL_PROXY_DIR"
+            PANEL_PROXY_KIND=""
+            PANEL_PROXY_DIR=""
+            PANEL_PROXY_TARGET=""
+            if [ -f "$CONF_FILE" ]; then
+                set_conf_var "PANEL_PROXY_KIND" "\"\""
+                set_conf_var "PANEL_PROXY_DIR" "\"\""
+                set_conf_var "PANEL_PROXY_TARGET" "\"\""
+            fi
+            echo -e "${GREEN}✅ 面板托管反代已清理。${NC}"
+        else
+            echo -e "${YELLOW}💡 已保留网页面板托管的 ${proxy_label} 反代服务。${NC}"
+        fi
     fi
 
     rm -f "$_VW_COMPOSE_FILE" "$_VW_ENV_FILE" 2>/dev/null || true
@@ -5283,7 +5608,7 @@ uninstall_services() {
         echo -e " 2) 仅卸载主服务"
         echo -e " ${RED}3) 全部卸载${NC}"
         echo -e " q) 取消返回"
-        read -p "请选择操作 [1-3, q]: " uninstall_choice
+        read -p "请选择操作 [1-3, q]: " uninstall_choice || return
 
         if [[ "$uninstall_choice" == "q" || "$uninstall_choice" == "Q" ]]; then
             return
@@ -5431,13 +5756,14 @@ check_dependencies
 auto_recover_conf
 load_conf_vars
 [ -n "$VW_DIR" ] && _update_cached_paths
+_apply_runtime_state_fallbacks
 [ -z "$BACKUP_MODE" ] && BACKUP_MODE=$(infer_backup_mode)
 persist_runtime_state_defaults
 
 # 主循环
 while true; do
     show_menu
-    read -p "请选择操作 [1-18, q]: " choice
+    read -p "请选择操作 [1-18, q]: " choice || { echo ""; exit 0; }
     case $choice in
         1)  generate_configs || true ; pause_point ;;
         2)  setup_backup_service || true ; pause_point ;;

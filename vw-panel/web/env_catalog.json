@@ -838,7 +838,7 @@
     {
       "key": "SSO_CLIENT_ID",
       "default": "11111",
-      "type": "number",
+      "type": "text",
       "label": "SSO 客户端 ID",
       "category": "单点登录",
       "help": "Vaultwarden 官方环境变量。"

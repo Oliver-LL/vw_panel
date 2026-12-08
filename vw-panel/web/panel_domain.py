@@ -200,7 +200,7 @@ def configure(app, data):
         verify_https(host, token, proof)
         config = dict(app.config, panel_route={
             'origin': origin, 'gateway': gateway, 'interface': interface,
-            'proxy': proxy['name'], 'port': port, 'protected': protected,
+            'source_ip': address, 'proxy': proxy['name'], 'port': port, 'protected': protected,
         })
         app.save_config(config)
     except Exception:
@@ -274,17 +274,22 @@ def repair(app, data):
     adapter = PanelNPM(app.manager, proxy, host, gateway, port, address, data['email'], data['password'])
     state_path = adapter.folder / 'route-state.json'
     previous_state = state_path.read_text() if state_path.exists() else None
+    superseded_state = None
     if previous_state is None:
         # Docker can issue a new container ID after a recreation. Recover only
         # a unique prior record that matches the configured upstream.
         matches = []
         for path in (app.state_dir / 'panel-npm').glob('*/' + host + '/route-state.json'):
-            saved = json.loads(path.read_text())
+            try:
+                saved = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
             if saved.get('domain') == host and saved.get('forward_host') == route['gateway'] and saved.get('forward_port') == route['port']:
                 matches.append(path)
         if len(matches) != 1:
             raise ValueError('无法确认原 NPM 站点的归属，请在 NPM 检查现有站点。')
-        saved = json.loads(matches[0].read_text())
+        superseded_state = matches[0]
+        saved = json.loads(superseded_state.read_text())
     else:
         saved = json.loads(previous_state)
     if (saved.get('domain'), saved.get('forward_host', route['gateway']), saved.get('forward_port', route['port'])) != (host, route['gateway'], route['port']):
@@ -315,7 +320,20 @@ def repair(app, data):
             adapter._npm_request(path, new, token, method='PUT')
         verify_https(*challenge)
         write_private(state_path, json.dumps(dict(saved, **new)))
-        app.save_config(dict(app.config, panel_route=dict(route, gateway=gateway, interface=interface, port=port)))
+        app.save_config(dict(app.config, panel_route=dict(route, gateway=gateway, interface=interface, source_ip=address, port=port)))
+        if superseded_state and superseded_state != state_path:
+            try:
+                superseded_state.unlink(missing_ok=True)
+                panel_npm_root = app.state_dir / 'panel-npm'
+                parent = superseded_state.parent
+                while parent != panel_npm_root and parent.is_relative_to(panel_npm_root):
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
+            except OSError:
+                pass
     except Exception as error:
         rollback_failed = False
         if upstream_changed:

@@ -1,7 +1,9 @@
 """Install and configure panel-owned NPM or Nginx proxies without a shell console."""
 from compose_yaml import compose_yaml
 import datetime
+import http.client
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -177,7 +179,7 @@ class ManagedProxyMixin:
             settings['email'] = previous.get('email') or email.lower()
             files['credentials.json'] = json.dumps({'email': settings['email'], 'password': password})
             service.update(image=NPM_IMAGE, ports=['80:80', '443:443', '%s:81' % port],
-                           environment={'INITIAL_ADMIN_EMAIL': settings['email'], 'INITIAL_ADMIN_PASSWORD': password.replace('$', '$$')},
+                           environment={'INITIAL_ADMIN_EMAIL': settings['email'].replace('$', '$$'), 'INITIAL_ADMIN_PASSWORD': password.replace('$', '$$')},
                            volumes=['./data:/data', './letsencrypt:/etc/letsencrypt'])
             services['npm'] = service
         else:
@@ -197,11 +199,19 @@ class ManagedProxyMixin:
         files['docker-compose.yml'] = compose_yaml({'services': services, 'networks': {network: {'external': True}}})
         return folder, files
 
+    def _ensure_webroot_mode(self, folder):
+        webroot = folder / 'webroot'
+        webroot.mkdir(exist_ok=True)
+        for sub in (webroot, webroot / '.well-known', webroot / '.well-known/acme-challenge'):
+            if sub.is_dir() and not sub.is_symlink():
+                os.chmod(sub, 0o755)
+
     def write_proxy_plan(self, plan):
         from manager import write_private
         folder, files = plan
         for name, value in files.items():write_private(folder / name, value)
         for name in ('data', 'letsencrypt', 'webroot'):(folder / name).mkdir(exist_ok=True)
+        self._ensure_webroot_mode(folder)
 
     def _npm_api_base(self):
         return 'http://127.0.0.1:%s/api/' % int(self.proxy_settings()['admin_port'])
@@ -224,7 +234,7 @@ class ManagedProxyMixin:
             # Classify a bounded response in memory, without putting it in the error/log.
             try:
                 body=error.read(32768).decode('utf-8','replace').lower()
-            except OSError:body=''
+            except (OSError, http.client.HTTPException):body=''
             finally:error.close()
             compat='';hint=''
             if path=='nginx/certificates' and verb=='POST':
@@ -239,7 +249,7 @@ class ManagedProxyMixin:
             raise NPMAPIError(path,verb,reason='timeout' if isinstance(error.reason,TimeoutError) else 'connect') from None
         except TimeoutError:
             raise NPMAPIError(path,verb,reason='timeout') from None
-        except OSError:
+        except (OSError, http.client.HTTPException):
             raise NPMAPIError(path,verb,reason='connect') from None
         if len(raw)>2*1024*1024:raise NPMAPIError(path,verb,reason='json')
         try:return json.loads(raw)
@@ -276,16 +286,18 @@ class ManagedProxyMixin:
         if host and label == '面板' and (host.get('domain_names') != [domain] or host.get('forward_host') != state.get('forward_host', forward_host)
                      or host.get('forward_port') != state.get('forward_port', forward_port)):
             raise ValueError('已记录的 NPM 站点被修改，已保留当前站点。')
-        if not host and any(domain in h.get('domain_names',[]) for h in hosts):
+        if not host and any(domain in (h.get('domain_names') or []) for h in hosts):
             raise ValueError('此域名已存在于 NPM，已保留其配置。请先在 NPM 确认现有站点。')
         certificates = self._npm_request('nginx/certificates', token=token)
         if not isinstance(certificates,list) or not all(isinstance(c,dict) for c in certificates):raise ValueError('NPM 证书列表格式不正确。')
         now = datetime.datetime.now(datetime.timezone.utc)
         certificate = None
         for item in certificates:
-            if item.get('provider')!='letsencrypt' or domain not in item.get('domain_names',[]):continue
+            if item.get('provider')!='letsencrypt' or domain not in (item.get('domain_names') or []):continue
+            expires_raw = item.get('expires_on') or ''
+            if not isinstance(expires_raw, str) or not expires_raw:continue
             try:
-                expires = datetime.datetime.fromisoformat(item.get('expires_on','').replace('Z','+00:00'))
+                expires = datetime.datetime.fromisoformat(expires_raw.replace('Z','+00:00'))
                 if expires.tzinfo is None:expires=expires.replace(tzinfo=datetime.timezone.utc)
                 if expires>now:certificate=item;break
             except ValueError:pass
@@ -303,11 +315,12 @@ class ManagedProxyMixin:
             host = self._npm_request('nginx/proxy-hosts/%s'%int(host['id']), payload, token, method='PUT')
         else:host = self._npm_request('nginx/proxy-hosts', payload, token)
         if not isinstance(host,dict) or not isinstance(host.get('id'),int) or host['id']<=0:raise ValueError('NPM 未返回有效站点。')
-        state = {'host_id':host['id'],'certificate_id':certificate['id'],'domain':domain}
+        updated_state = {k: state[k] for k in ('network', 'email', 'email_source') if k in state}
+        updated_state.update({'host_id':host['id'],'certificate_id':certificate['id'],'domain':domain})
         if label == '面板':
-            state['forward_host'], state['forward_port'] = forward_host, forward_port
-        write_private(state_path,json.dumps(state))
-        if host.get('meta', {}).get('nginx_online') is False:raise ValueError('NPM 站点已创建但未能加载，请查看代理日志后重试。')
+            updated_state['forward_host'], updated_state['forward_port'] = forward_host, forward_port
+        write_private(state_path,json.dumps(updated_state))
+        if (host.get('meta') or {}).get('nginx_online') is False:raise ValueError('NPM 站点已创建但未能加载，请查看代理日志后重试。')
         self.emit('NPM 站点与 HTTPS 已配置，后续证书由 NPM 自动续期。')
 
     def deploy_managed_proxy(self, upgrade=False):
@@ -319,6 +332,7 @@ class ManagedProxyMixin:
             self._command(compose('up','-d','npm'))
             self.configure_npm()
         else:
+            self._ensure_webroot_mode(folder)
             active = folder/'conf.d/site.conf';previous = active.read_text()
             domain=settings['domain'];certificate=folder/'letsencrypt/live'/domain/'fullchain.pem'
             if not certificate.exists():write_private(active,bootstrap_nginx(domain))

@@ -109,6 +109,16 @@ class ExistingNPM(ManagedProxyMixin):
             write_private(state,json.dumps(saved))
             write_private(self.manager.state/'existing-npm'/'last-target.json',json.dumps({'target':self.target}))
             self.emit('已在现有 NPM 写入密码库站点与 HTTPS。请实际打开密码库验证访问。')
+        except Exception:
+            if state.exists():
+                try:
+                    from manager import write_private
+                    saved=json.loads(state.read_text())
+                    if saved.get('domain')==self.domain and not saved.get('network'):
+                        saved['network']=self.network;saved['email']=self.email;saved['email_source']=getattr(self,'email_source','login')
+                        write_private(state,json.dumps(saved))
+                except (OSError,ValueError):pass
+            raise
         finally:
             self.password=''
 

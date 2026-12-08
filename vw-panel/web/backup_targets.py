@@ -46,7 +46,9 @@ def normalize(manager,targets):
     if not isinstance(targets,list) or len(targets)>20:raise ValueError('最多可配置 20 个备份目标。')
     env_file,_=files(manager)
     if not env_file.exists():raise ValueError('请先保存备份计划。')
-    parser=configparser.ConfigParser(interpolation=None);parser.read(env_file.parent/'vw-backup-config/rclone/rclone.conf')
+    parser=configparser.ConfigParser(interpolation=None)
+    try:parser.read(env_file.parent/'vw-backup-config/rclone/rclone.conf')
+    except (configparser.Error,UnicodeDecodeError):raise ValueError('rclone.conf 格式损坏，请检查配置文件。') from None
     previous=read(manager);result=[];ids=set();destinations=set()
     for row in targets:
         if not isinstance(row,dict):raise ValueError('备份目标格式不正确。')
