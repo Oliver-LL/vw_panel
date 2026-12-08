@@ -8,9 +8,11 @@
 const $ = id => document.getElementById(id);
 
 const THEME_STORAGE_KEY = 'vw-panel-theme';
+const THEME_ORDER = ['pro-dark', 'icloud-light', 'titanium'];
 const PANEL_THEMES = {
-  'pro-dark': { short: '钛金属玻璃', full: 'Pro Dark · 钛金属液态玻璃' },
-  titanium: { short: '阳极氧化铝', full: 'Mac Studio · 阳极氧化铝' },
+  'pro-dark': { short: '钛金属玻璃', full: 'Pro Dark · 钛金属液态玻璃', scheme: 'dark' },
+  'icloud-light': { short: 'iCloud 浅色', full: 'iCloud · 冰川浅色液态玻璃', scheme: 'light' },
+  titanium: { short: '阳极氧化铝', full: 'Mac Studio · 阳极氧化铝', scheme: 'dark' },
 };
 const OVERVIEW_PROXY_LABELS = {
   caddy: 'Caddy',
@@ -134,6 +136,8 @@ let presentationFrame = 0;
 let noticeTimer = null;
 let pendingDialog = null;
 const dirty = new Set();
+const formBaselines = new Map();
+const envBaselines = new Map();
 const savingForms = new Set();
 const activeUploads = new Set();
 
@@ -236,23 +240,29 @@ function bindDialogBackdropClose(dialog, onClose) {
   });
 }
 
+function normalizePanelTheme(value) {
+  return Object.hasOwn(PANEL_THEMES, value) ? value : 'pro-dark';
+}
+
 function readSavedPanelTheme() {
   try {
-    return localStorage.getItem(THEME_STORAGE_KEY) === 'titanium' ? 'titanium' : 'pro-dark';
+    return normalizePanelTheme(localStorage.getItem(THEME_STORAGE_KEY));
   } catch {
     return 'pro-dark';
   }
 }
 
 function applyPanelTheme(theme, { persist = true, notify = false } = {}) {
-  const next = theme === 'titanium' ? 'titanium' : 'pro-dark';
+  const next = normalizePanelTheme(theme);
+  const meta = PANEL_THEMES[next];
   document.documentElement.dataset.theme = next;
+  const schemeMeta = document.querySelector('meta[name="color-scheme"]');
+  if (schemeMeta) schemeMeta.setAttribute('content', meta.scheme);
   if (persist) {
     try {
       localStorage.setItem(THEME_STORAGE_KEY, next);
     } catch {}
   }
-  const meta = PANEL_THEMES[next];
   document.querySelectorAll('[data-theme-choice]').forEach(btn => {
     btn.setAttribute('aria-checked', String(btn.dataset.themeChoice === next));
   });
@@ -262,14 +272,327 @@ function applyPanelTheme(theme, { persist = true, notify = false } = {}) {
   if (activeBadge) activeBadge.textContent = '当前：' + meta.short;
   const quickBtn = $('theme-quick-toggle');
   if (quickBtn) {
-    const other = next === 'titanium' ? PANEL_THEMES['pro-dark'].short : PANEL_THEMES.titanium.short;
-    const tip = '当前材质：' + meta.short + '，点击切换为' + other;
+    const nextIdx = (THEME_ORDER.indexOf(next) + 1) % THEME_ORDER.length;
+    const nextName = PANEL_THEMES[THEME_ORDER[nextIdx]].short;
+    const tip = '当前材质：' + meta.short + '，点击切换为 ' + nextName;
     quickBtn.title = tip;
     quickBtn.setAttribute('aria-label', tip);
   }
   if (notify && authPhase === 'authenticated') {
     notice('已切换外观材质：' + meta.full, false, { kind: 'info' });
   }
+}
+
+function getFixedContainingOrigin(host) {
+  if (!host || host === document.body || host === document.documentElement) return { left: 0, top: 0 };
+  const style = getComputedStyle(host);
+  const createsBlock =
+    (style.backdropFilter && style.backdropFilter !== 'none') ||
+    (style.webkitBackdropFilter && style.webkitBackdropFilter !== 'none') ||
+    (style.transform && style.transform !== 'none');
+  if (!createsBlock) return { left: 0, top: 0 };
+  const rect = host.getBoundingClientRect();
+  return {
+    left: rect.left + (parseFloat(style.borderLeftWidth) || 0),
+    top: rect.top + (parseFloat(style.borderTopWidth) || 0),
+  };
+}
+
+let activeGlassSelect = null;
+let glassSelectMenu = null;
+let glassSelectItems = [];
+let glassSelectActiveIdx = -1;
+let glassSelectTypeBuf = '';
+let glassSelectTypeTimer = 0;
+
+function ensureGlassSelectMenu() {
+  if (glassSelectMenu) return glassSelectMenu;
+  const menu = document.createElement('div');
+  menu.id = 'glass-select-menu';
+  menu.className = 'glass-select-menu';
+  menu.setAttribute('role', 'listbox');
+  menu.tabIndex = -1;
+  menu.hidden = true;
+  document.body.append(menu);
+  glassSelectMenu = menu;
+  return menu;
+}
+
+function isGlassSelectEligible(node) {
+  return (
+    node instanceof HTMLSelectElement &&
+    !node.multiple &&
+    !(node.size > 1) &&
+    !node.disabled &&
+    node.options.length > 0
+  );
+}
+
+function setGlassSelectHighlight(index, scroll = true) {
+  if (!glassSelectItems.length) {
+    glassSelectActiveIdx = -1;
+    return;
+  }
+  glassSelectItems.forEach((btn, i) => {
+    btn.classList.toggle('is-active', i === index);
+  });
+  glassSelectActiveIdx = index;
+  if (scroll && index >= 0 && glassSelectItems[index]) {
+    glassSelectItems[index].scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function moveGlassSelectHighlight(delta) {
+  if (!glassSelectItems.length) return;
+  const count = glassSelectItems.length;
+  let idx = glassSelectActiveIdx;
+  for (let step = 0; step < count; step++) {
+    idx = (idx + delta + count) % count;
+    if (!glassSelectItems[idx].disabled) {
+      setGlassSelectHighlight(idx, true);
+      return;
+    }
+  }
+}
+
+function closeGlassSelect({ restoreFocus = false } = {}) {
+  const prev = activeGlassSelect;
+  activeGlassSelect = null;
+  glassSelectItems = [];
+  glassSelectActiveIdx = -1;
+  glassSelectTypeBuf = '';
+  if (prev) {
+    delete prev.dataset.glassOpen;
+    prev.setAttribute('aria-expanded', 'false');
+    if (restoreFocus && prev.isConnected && !prev.disabled) {
+      prev.focus({ preventScroll: true });
+    }
+  }
+  if (glassSelectMenu) {
+    glassSelectMenu.hidden = true;
+    glassSelectMenu.replaceChildren();
+    if (glassSelectMenu.parentElement !== document.body) {
+      document.body.append(glassSelectMenu);
+    }
+  }
+}
+
+function commitGlassSelectOption(optionValue) {
+  const select = activeGlassSelect;
+  if (!select) return;
+  const changed = select.value !== optionValue;
+  select.value = optionValue;
+  closeGlassSelect({ restoreFocus: true });
+  if (changed) {
+    select.dispatchEvent(new Event('input', { bubbles: true }));
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+}
+
+function positionGlassSelectMenu(select, menu) {
+  const host = select.closest('dialog[open]') || document.body;
+  if (menu.parentElement !== host) host.append(menu);
+  const rect = select.getBoundingClientRect();
+  const origin = getFixedContainingOrigin(host);
+  const minWidth = Math.min(Math.max(Math.round(rect.width), 176), Math.max(176, innerWidth - 16));
+  const maxWidth = Math.min(Math.max(minWidth, 420), Math.max(176, innerWidth - 16));
+  menu.style.minWidth = minWidth + 'px';
+  menu.style.maxWidth = maxWidth + 'px';
+  menu.style.width = 'max-content';
+  const width = Math.min(maxWidth, Math.max(minWidth, Math.ceil(menu.getBoundingClientRect().width)));
+  menu.style.width = width + 'px';
+  menu.style.maxHeight = '';
+  const measuredHeight = Math.min(menu.scrollHeight + 2, 320);
+  const spaceBelow = innerHeight - rect.bottom - 14;
+  const spaceAbove = rect.top - 14;
+  const openAbove = spaceBelow < Math.min(measuredHeight, 180) && spaceAbove > spaceBelow;
+  const maxHeight = Math.max(96, Math.min(320, openAbove ? spaceAbove : spaceBelow));
+  menu.style.maxHeight = maxHeight + 'px';
+  const actualHeight = Math.min(menu.scrollHeight + 2, maxHeight);
+  const left = Math.max(8, Math.min(rect.left, innerWidth - width - 8));
+  const top = openAbove ? Math.max(8, rect.top - actualHeight - 6) : Math.min(innerHeight - actualHeight - 8, rect.bottom + 6);
+  menu.classList.toggle('is-above', openAbove);
+  menu.style.left = Math.round(left - origin.left) + 'px';
+  menu.style.top = Math.round(top - origin.top) + 'px';
+}
+
+function openGlassSelect(select) {
+  if (!isGlassSelectEligible(select)) return;
+  if (activeGlassSelect === select) {
+    closeGlassSelect({ restoreFocus: true });
+    return;
+  }
+  closeGlassSelect();
+  const menu = ensureGlassSelectMenu();
+  const frag = document.createDocumentFragment();
+  const buttons = [];
+  let selectedIdx = -1;
+
+  const appendOption = opt => {
+    if (opt.hidden) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'glass-select-option';
+    btn.setAttribute('role', 'option');
+    const isSelected = opt.value === select.value;
+    btn.setAttribute('aria-selected', String(isSelected));
+    btn.disabled = !!opt.disabled;
+    const check = document.createElement('span');
+    check.className = 'glass-select-check';
+    check.setAttribute('aria-hidden', 'true');
+    if (isSelected) {
+      const svg = createSvgNode('svg', {
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        'stroke-width': '2.6',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+      });
+      svg.append(createSvgNode('path', { d: 'm5 12 5 5L20 7' }));
+      check.append(svg);
+    }
+    const label = document.createElement('span');
+    label.className = 'glass-select-label';
+    label.textContent = opt.textContent || opt.label || '';
+    btn.append(check, label);
+    const myIdx = buttons.length;
+    if (isSelected && !opt.disabled) selectedIdx = myIdx;
+    btn.addEventListener('pointerenter', () => {
+      if (!btn.disabled) setGlassSelectHighlight(myIdx, false);
+    });
+    btn.addEventListener('mousedown', event => {
+      event.preventDefault();
+    });
+    btn.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!btn.disabled) commitGlassSelectOption(opt.value);
+    });
+    buttons.push(btn);
+    frag.append(btn);
+  };
+
+  for (const child of select.children) {
+    if (child.tagName === 'OPTGROUP') {
+      if (child.hidden) continue;
+      const heading = document.createElement('div');
+      heading.className = 'glass-select-group';
+      heading.textContent = child.label || '';
+      frag.append(heading);
+      for (const opt of child.children) {
+        if (opt.tagName === 'OPTION') appendOption(opt);
+      }
+    } else if (child.tagName === 'OPTION') {
+      appendOption(child);
+    }
+  }
+  if (!buttons.length) return;
+  menu.replaceChildren(frag);
+  menu.hidden = false;
+  activeGlassSelect = select;
+  glassSelectItems = buttons;
+  select.dataset.glassOpen = 'true';
+  select.setAttribute('aria-expanded', 'true');
+  positionGlassSelectMenu(select, menu);
+  const firstEnabled = selectedIdx >= 0 ? selectedIdx : buttons.findIndex(b => !b.disabled);
+  setGlassSelectHighlight(firstEnabled, true);
+}
+
+function initGlassSelectPopovers() {
+  document.addEventListener('mousedown', event => {
+    if (event.button !== 0) return;
+    if (isGlassSelectEligible(event.target)) {
+      event.preventDefault();
+      event.target.focus({ preventScroll: true });
+      openGlassSelect(event.target);
+    }
+  });
+  document.addEventListener('pointerdown', event => {
+    if (!activeGlassSelect || !glassSelectMenu) return;
+    if (event.target === activeGlassSelect || glassSelectMenu.contains(event.target)) return;
+    closeGlassSelect();
+  });
+  document.addEventListener(
+    'keydown',
+    event => {
+      if (activeGlassSelect) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          closeGlassSelect({ restoreFocus: true });
+          return;
+        }
+        if (event.key === 'Tab') {
+          closeGlassSelect();
+          return;
+        }
+        if (event.key === 'ArrowDown') {
+          event.preventDefault();
+          moveGlassSelectHighlight(1);
+          return;
+        }
+        if (event.key === 'ArrowUp') {
+          event.preventDefault();
+          moveGlassSelectHighlight(-1);
+          return;
+        }
+        if (event.key === 'Home') {
+          event.preventDefault();
+          setGlassSelectHighlight(
+            glassSelectItems.findIndex(b => !b.disabled),
+            true
+          );
+          return;
+        }
+        if (event.key === 'End') {
+          event.preventDefault();
+          for (let i = glassSelectItems.length - 1; i >= 0; i--) {
+            if (!glassSelectItems[i].disabled) {
+              setGlassSelectHighlight(i, true);
+              break;
+            }
+          }
+          return;
+        }
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          const btn = glassSelectItems[glassSelectActiveIdx];
+          if (btn && !btn.disabled) btn.click();
+          return;
+        }
+        if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          glassSelectTypeBuf += event.key.toLowerCase();
+          clearTimeout(glassSelectTypeTimer);
+          glassSelectTypeTimer = setTimeout(() => {
+            glassSelectTypeBuf = '';
+          }, 550);
+          const match = glassSelectItems.findIndex(
+            b => !b.disabled && (b.textContent || '').trim().toLowerCase().startsWith(glassSelectTypeBuf)
+          );
+          if (match >= 0) setGlassSelectHighlight(match, true);
+          return;
+        }
+      } else if (isGlassSelectEligible(event.target) && ['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(event.key)) {
+        event.preventDefault();
+        openGlassSelect(event.target);
+      }
+    },
+    true
+  );
+  addEventListener('resize', () => {
+    if (activeGlassSelect) closeGlassSelect();
+  });
+  addEventListener(
+    'scroll',
+    event => {
+      if (!activeGlassSelect || !glassSelectMenu) return;
+      if (event.target === glassSelectMenu || (event.target instanceof Node && glassSelectMenu.contains(event.target))) return;
+      closeGlassSelect();
+    },
+    { capture: true, passive: true }
+  );
+  addEventListener('hashchange', () => closeGlassSelect());
 }
 
 function initSpecularGlassGlare() {
@@ -399,8 +722,9 @@ document.addEventListener('click', event => {
   }
 
   if (event.target.closest('#theme-quick-toggle')) {
-    const current = document.documentElement.dataset.theme === 'titanium' ? 'titanium' : 'pro-dark';
-    applyPanelTheme(current === 'titanium' ? 'pro-dark' : 'titanium', { persist: true, notify: true });
+    const current = normalizePanelTheme(document.documentElement.dataset.theme);
+    const next = THEME_ORDER[(THEME_ORDER.indexOf(current) + 1) % THEME_ORDER.length];
+    applyPanelTheme(next, { persist: true, notify: true });
     return;
   }
 
@@ -867,7 +1191,10 @@ function showLogin(message = '') {
   if ($('service-log-meta')) $('service-log-meta').textContent = '';
   if ($('live-logs')) $('live-logs').checked = false;
   lastLive = 0;
+  closeGlassSelect();
   dirty.clear();
+  formBaselines.clear();
+  envBaselines.clear();
   notice('');
 }
 
@@ -990,7 +1317,7 @@ function route() {
     if (owner && owner !== page) dialog.close();
   }
   $('breadcrumb').textContent = PAGE_NAMES[page];
-  document.title = PAGE_NAMES[page] + ' · Vaultwarden';
+  document.title = PAGE_NAMES[page] + ' · VW PANEL';
 }
 
 addEventListener('hashchange', () => {
@@ -1216,16 +1543,72 @@ function updateGroupSummaries() {
     statusEl.hidden = !status;
 
     const form = group.closest('form') || group.querySelector('form');
-    if (form) {
-      if (form.id === 'token-form') {
+    const formId = form?.getAttribute('id') || '';
+    if (formId) {
+      if (formId === 'token-form') {
         const hasVal = !!(form.elements.password?.value || form.elements.confirmation?.value);
         group.dataset.changed = hasVal ? 'true' : 'false';
-      } else if (!dirty.has(form.id)) {
-        group.dataset.changed = 'false';
+      } else {
+        group.dataset.changed = dirty.has(formId) ? 'true' : 'false';
       }
     }
     group.querySelector('.group-changed').hidden = group.dataset.changed !== 'true';
   }
+}
+
+function serializeFormState(id) {
+  const form = $(id);
+  if (!form) return '';
+  const values = {};
+  const skipPushCreds = id === 'push-form' && !form.elements.enabled?.checked;
+  const skipNotifyFields = id === 'notifications-form' && !form.elements.MAIL_SMTP_ENABLE?.checked;
+  const skipBackupZip = id === 'backup-form' && !form.elements.ZIP_ENABLE?.checked;
+  for (const field of form.elements) {
+    if (!field.name) continue;
+    if (skipPushCreds && field.closest('#push-credentials')) continue;
+    if (skipNotifyFields && field.closest('#notifications-fields')) continue;
+    if (skipBackupZip && (field.closest('#backup-zip-fields') || field.closest('#backup-password-field'))) continue;
+    values[field.name] = field.type === 'checkbox' ? field.checked : field.value;
+  }
+  return JSON.stringify(Object.keys(values).sort().map(key => [key, values[key]]));
+}
+
+function setFormGroupChanged(form, changed) {
+  if (!form) return;
+  const group = form.closest('.config-group') || form.querySelector('.config-group');
+  if (group) group.dataset.changed = changed ? 'true' : 'false';
+}
+
+function captureFormBaseline(id) {
+  const form = $(id);
+  if (!form) return;
+  formBaselines.set(id, serializeFormState(id));
+  dirty.delete(id);
+  setFormGroupChanged(form, false);
+}
+
+function syncFormDirty(id) {
+  if (!id) return false;
+  const form = $(id);
+  if (!form) return false;
+  if (id === 'core-env-form' || id === 'backup-env-form') {
+    const scope = id === 'core-env-form' ? 'core' : 'backup';
+    const isDirty = envBaselines.has(scope) ? serializeEnvironmentState(scope) !== envBaselines.get(scope) : true;
+    if (isDirty) dirty.add(id);
+    else dirty.delete(id);
+    setFormGroupChanged(form, isDirty);
+    return isDirty;
+  }
+  if (id === 'token-form') {
+    const hasVal = !!(form.elements.password?.value || form.elements.confirmation?.value);
+    setFormGroupChanged(form, hasVal);
+    return hasVal;
+  }
+  const isDirty = formBaselines.has(id) ? serializeFormState(id) !== formBaselines.get(id) : true;
+  if (isDirty) dirty.add(id);
+  else dirty.delete(id);
+  setFormGroupChanged(form, isDirty);
+  return isDirty;
 }
 
 function formValues(id, { includeDisabled = false } = {}) {
@@ -1253,6 +1636,7 @@ function fill(id, values) {
       field.value = value;
     }
   }
+  captureFormBaseline(id);
 }
 
 function formatSize(bytes) {
@@ -1294,14 +1678,9 @@ $('backup-cron-preset')?.addEventListener('change', event => {
     schedulePresentation();
     return;
   }
-  const changed = input.value.trim() !== preset.value;
   input.value = preset.value;
   customField.hidden = true;
-  if (changed) {
-    dirty.add('backup-form');
-    const group = $('backup-form').querySelector('.config-group');
-    if (group) group.dataset.changed = 'true';
-  }
+  syncFormDirty('backup-form');
   schedulePresentation();
 });
 
@@ -1320,11 +1699,11 @@ for (const id of [
   if (!form) continue;
   form.addEventListener('input', event => {
     if (event.target.id === 'backup-cron-preset') return;
-    dirty.add(id);
+    syncFormDirty(id);
   });
   form.addEventListener('change', event => {
     if (event.target.id === 'backup-cron-preset') return;
-    dirty.add(id);
+    syncFormDirty(id);
   });
 }
 
@@ -1853,6 +2232,7 @@ async function loadConfig() {
     renderFiles(cfg.files);
     renderExtras(cfg);
     routeHelp();
+    if (!dirty.has('core-form')) captureFormBaseline('core-form');
     updateGroupSummaries();
     renderPresentation();
     if (!proxyEnvironment && !proxyDetectionLoading) loadProxyEnvironment();
@@ -2053,6 +2433,7 @@ async function loadProxyEnvironment() {
   const sequence = ++proxyDetectionSequence;
   proxyDetectionLoading = true;
   routeHelp();
+  if (!dirty.has('core-form')) captureFormBaseline('core-form');
   try {
     const env = await api('proxy/environment');
     if (epoch !== authEpoch || sequence !== proxyDetectionSequence) return;
@@ -2064,6 +2445,7 @@ async function loadProxyEnvironment() {
     if (epoch === authEpoch && sequence === proxyDetectionSequence) {
       proxyDetectionLoading = false;
       routeHelp();
+      if (!dirty.has('core-form')) captureFormBaseline('core-form');
     }
   }
 }
@@ -2483,8 +2865,8 @@ function routeHelp() {
 $('proxy-source').onchange = () => {
   proxySourcePreference = $('proxy-source').value;
   if (proxySourcePreference !== 'auto') syncProxyModes(proxySourcePreference);
-  dirty.add('core-form');
   routeHelp();
+  syncFormDirty('core-form');
   if ((proxySourcePreference === 'auto' || !proxyEnvironment) && !proxyDetectionLoading) loadProxyEnvironment();
 };
 
@@ -2515,8 +2897,8 @@ $('proxy-choice').onchange = () => {
   $('core-form').elements.network.value = $('proxy-choice').value;
   proxyNetworkEdited = true;
   proxyManualNetwork = $('proxy-choice').value;
-  dirty.add('core-form');
   routeHelp();
+  syncFormDirty('core-form');
 };
 $('proxy-log-source').onchange = () => {
   proxyLogPreference = $('proxy-log-source').value;
@@ -2530,15 +2912,15 @@ $('auto-proxy-target').onchange = () => {
     autoProxyTarget = '';
     proxySourcePreference = 'existing';
     syncProxyModes('existing');
-    dirty.add('core-form');
     routeHelp();
+    syncFormDirty('core-form');
     return;
   }
   autoProxyTarget = $('auto-proxy-target').value;
   proxyNetworkEdited = false;
   proxyManualNetwork = '';
-  dirty.add('core-form');
   routeHelp();
+  syncFormDirty('core-form');
 };
 
 $('show-npm-credentials').onclick = async () => {
@@ -3857,7 +4239,7 @@ async function prefillPresetForm(remote) {
   form.elements.name.value = remote.name;
   renderPresetFields(presetId, values);
   form.elements.set_target.checked = !!target && target.enabled !== false;
-  dirty.delete('preset-form');
+  captureFormBaseline('preset-form');
   showStorageMethod('preset');
   markStorageDraftBaseline();
   openWorkspaceDialog('storage-dialog');
@@ -4010,7 +4392,7 @@ $('new-storage').onclick = async () => {
   form.elements.name.value = '';
   renderPresetFields(form.elements.preset.value);
   form.elements.set_target.checked = true;
-  dirty.delete('preset-form');
+  captureFormBaseline('preset-form');
   showStorageMethod('preset');
   $('storage-type').value = '';
   $('preset-form').hidden = true;
@@ -4462,7 +4844,7 @@ function openTargetEditor(target = null) {
   $('target-dialog-title').textContent = target ? '编辑备份目标' : '添加备份目标';
   const submit = form.querySelector('button[type=submit]');
   if (submit) submit.disabled = taskRunning || panelUpdating || taskStarting;
-  dirty.delete('target-editor-form');
+  captureFormBaseline('target-editor-form');
   openWorkspaceDialog('target-dialog');
 }
 
@@ -5165,7 +5547,8 @@ function renderEnvironmentEditors(catalog) {
       form.querySelector('.env-selection').textContent = '读取配置目录后即可按需添加。';
       continue;
     }
-    if (dirty.has(form.id)) continue;
+    const formId = form.getAttribute('id') || '';
+    if (dirty.has(formId)) continue;
     const state = { specs: new Map(catalog[scope].map(item => [item.key, item])), rows: new Map(), removed: new Set() };
     environmentEditors.set(scope, state);
     form.querySelector('.env-source').href = catalog.sources[scope].url;
@@ -5185,16 +5568,27 @@ function renderEnvironmentEditors(catalog) {
     for (const spec of state.specs.values()) {
       if (spec.present && (spec.editable || spec.category === '未收录配置')) addEnvironmentRow(scope, spec);
     }
+    envBaselines.set(scope, serializeEnvironmentState(scope));
+    dirty.delete(formId);
+    setFormGroupChanged(form, false);
     renderRemovedEnvChips(scope);
     updateEnvironmentPicker(scope);
   }
 }
 
+function serializeEnvironmentState(scope) {
+  const state = environmentEditors.get(scope);
+  if (!state) return '';
+  const rows = Array.from(state.rows.entries())
+    .filter(([, row]) => row.spec.editable)
+    .map(([key, row]) => [key, row.input.value])
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  const removed = [...state.removed].sort();
+  return JSON.stringify({ rows, removed });
+}
+
 function environmentChanged(scope) {
-  const form = $(scope + '-env-form');
-  dirty.add(form.id);
-  const group = form.closest('.config-group');
-  if (group) group.dataset.changed = 'true';
+  syncFormDirty(scope + '-env-form');
   renderRemovedEnvChips(scope);
   schedulePresentation();
 }
@@ -5362,7 +5756,8 @@ for (const scope of ['core', 'backup']) {
   };
   form.onsubmit = async event => {
     event.preventDefault();
-    if (savingForms.has(form.id)) return;
+    const formId = form.getAttribute('id') || '';
+    if (savingForms.has(formId)) return;
     const state = environmentEditors.get(scope);
     if (!state) return;
     const values = Object.fromEntries(
@@ -5372,18 +5767,18 @@ for (const scope of ['core', 'backup']) {
     );
     const button = form.querySelector('button[type=submit]');
     const epoch = authEpoch;
-    savingForms.add(form.id);
+    savingForms.add(formId);
     button.disabled = true;
     try {
       const result = await api('config/' + scope + '-env', { values, remove: [...state.removed] });
-      dirty.delete(form.id);
+      dirty.delete(formId);
       clearPasswordInputs(form);
       notice(result.message);
       await loadConfig();
     } catch (error) {
       if (!isSessionTransition(error)) notice(error.message, true);
     } finally {
-      savingForms.delete(form.id);
+      savingForms.delete(formId);
       if (epoch === authEpoch) {
         button.disabled =
           taskRunning || panelUpdating || !(scope === 'core' ? cfg?.configured : cfg?.backup_configured);
@@ -6100,6 +6495,7 @@ $('upgrade-panel').onclick = async () => {
 
 applyPanelTheme(readSavedPanelTheme(), { persist: false, notify: false });
 initSpecularGlassGlare();
+initGlassSelectPopovers();
 
 document.querySelector('.theme-grid')?.addEventListener('keydown', event => {
   if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
@@ -6121,8 +6517,14 @@ route();
 
 document.addEventListener('input', event => {
   if (event.target.matches('.env-search,.env-select,.env-category,#terminal-input,#action-dialog-input,#password,#backup-cron-preset')) return;
-  const group = event.target.closest('.config-group');
-  if (group) group.dataset.changed = 'true';
+  const form = event.target.closest('form');
+  const formId = form?.getAttribute('id') || '';
+  if (formId) {
+    syncFormDirty(formId);
+  } else {
+    const group = event.target.closest('.config-group');
+    if (group) group.dataset.changed = 'true';
+  }
   schedulePresentation();
 });
 
@@ -6148,7 +6550,8 @@ document.addEventListener(
   'reset',
   event => {
     const target = event.target;
-    if (target instanceof HTMLFormElement && target.id) dirty.delete(target.id);
+    const resetFormId = target instanceof HTMLFormElement ? target.getAttribute('id') || '' : '';
+    if (resetFormId) dirty.delete(resetFormId);
     const group = target.querySelector?.('.config-group') || target.closest?.('.config-group');
     if (group) group.dataset.changed = 'false';
     if (target instanceof Element) resetPasswordVisibility(target);

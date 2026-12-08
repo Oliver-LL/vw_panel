@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>Vaultwarden · 管理中心</title>
-  <link rel="stylesheet" href="/style.css?v=0.8.1">
-  <script src="/app.js?v=0.8.1" defer></script>
+  <title>VW PANEL · 管理中心</title>
+  <link rel="stylesheet" href="/style.css?v=0.8.2">
+  <script src="/app.js?v=0.8.2" defer></script>
 </head>
 <body>
   <div class="ambient-mesh" aria-hidden="true"><i class="mesh-a"></i><i class="mesh-b"></i><i class="mesh-c"></i></div>
@@ -32,8 +32,8 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="3"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
         </span>
         <div>
-          <strong>Vaultwarden</strong>
-          <small>PRIVATE CONSOLE</small>
+          <strong>VW PANEL</strong>
+          <small>管理中心 · CONSOLE</small>
         </div>
       </div>
       <div class="login-hero">
@@ -94,8 +94,8 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="3"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
           </span>
           <div>
-            <strong>Vaultwarden</strong>
-            <small>Private Console</small>
+            <strong>VW PANEL</strong>
+            <small>管理中心 · CONSOLE</small>
           </div>
         </a>
         <button id="nav-close" class="icon-btn mobile-only" type="button" aria-label="关闭导航">×</button>
@@ -136,46 +136,53 @@
       </nav>
 
       <div class="aside-bottom">
-        <div class="server-chip">
-          <span class="dot" aria-hidden="true"></span>
-          <div class="server-chip-text">
-            <strong>私人服务器</strong>
-            <small id="server-address">正在连接</small>
+        <div class="aside-dock">
+          <div class="server-chip">
+            <span class="server-avatar" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6.5" rx="2"/><rect x="3" y="13.5" width="18" height="6.5" rx="2"/><circle cx="7.2" cy="7.25" r="1" fill="currentColor" stroke="none"/><circle cx="7.2" cy="16.75" r="1" fill="currentColor" stroke="none"/></svg>
+              <i class="server-dot" aria-hidden="true"></i>
+            </span>
+            <div class="server-chip-text">
+              <strong>私人服务器</strong>
+              <small id="server-address">正在连接</small>
+            </div>
+            <button id="logout" class="dock-logout" type="button" title="退出登录" aria-label="退出登录">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
+            </button>
           </div>
-        </div>
-        <button id="logout" class="ghost full" type="button">
-          <span>退出登录</span>
-          <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
-        </button>
 
-        <details id="version-menu">
-          <summary id="check-updates" class="version update-version" aria-label="查看版本和更新" aria-haspopup="dialog" aria-controls="panel-update">
-            <span>VW PANEL</span>
-            <span class="version-pill"><b id="panel-version">0.8.1</b><i id="update-dot" hidden></i></span>
-          </summary>
-          <section id="panel-update" class="panel-update glass-tile" role="dialog" aria-labelledby="update-heading" tabindex="-1">
-            <header class="version-popover-head">
-              <span id="update-heading">面板版本与更新</span>
-              <button id="refresh-updates" type="button" aria-label="重新检查更新" title="重新检查更新"><svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-15.5-6.3L3 8m0-5v5h5M3 12a9 9 0 0 0 15.5 6.3L21 16m0 5v-5h-5"/></svg></button>
-            </header>
-            <div class="version-popover-release">
-              <strong id="popover-current">v0.8.1</strong>
-              <p>最新版本：<span id="popover-latest">检查中…</span></p>
-            </div>
-            <div class="version-popover-status" role="status">
-              <span aria-hidden="true" class="version-status-icon"><svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14m0 0 6-6m-6 6-6-6"/></svg></span>
-              <div>
-                <strong id="popover-status-title">检查面板更新</strong>
-                <p id="update-message">点击刷新按钮检查。</p>
+          <details id="version-menu">
+            <summary id="check-updates" class="version update-version" aria-label="查看版本和更新" aria-haspopup="dialog" aria-controls="panel-update">
+              <span class="version-label">版本与更新</span>
+              <span class="version-right">
+                <span class="version-pill"><i id="update-dot" hidden></i><span class="version-v" aria-hidden="true">v</span><b id="panel-version">0.8.2</b></span>
+                <svg class="version-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+              </span>
+            </summary>
+            <section id="panel-update" class="panel-update glass-tile" role="dialog" aria-labelledby="update-heading" tabindex="-1">
+              <header class="version-popover-head">
+                <span id="update-heading">面板版本与更新</span>
+                <button id="refresh-updates" type="button" aria-label="重新检查更新" title="重新检查更新"><svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-15.5-6.3L3 8m0-5v5h5M3 12a9 9 0 0 0 15.5 6.3L21 16m0 5v-5h-5"/></svg></button>
+              </header>
+              <div class="version-popover-release">
+                <strong id="popover-current">v0.8.2</strong>
+                <p>最新版本：<span id="popover-latest">检查中…</span></p>
               </div>
-            </div>
-            <div class="version-popover-actions">
-              <button id="upgrade-panel" class="primary full" type="button" hidden>立即更新</button>
-              <button id="cancel-storage-for-update" type="button" class="secondary full" hidden>结束存储配置</button>
-              <a href="https://github.com/Oliver-LL/vw_panel/blob/main/vw-panel/CHANGELOG.md" target="_blank" rel="noopener noreferrer">查看更新日志 ↗</a>
-            </div>
-          </section>
-        </details>
+              <div class="version-popover-status" role="status">
+                <span aria-hidden="true" class="version-status-icon"><svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14m0 0 6-6m-6 6-6-6"/></svg></span>
+                <div>
+                  <strong id="popover-status-title">检查面板更新</strong>
+                  <p id="update-message">点击刷新按钮检查。</p>
+                </div>
+              </div>
+              <div class="version-popover-actions">
+                <button id="upgrade-panel" class="primary full" type="button" hidden>立即更新</button>
+                <button id="cancel-storage-for-update" type="button" class="secondary full" hidden>结束存储配置</button>
+                <a href="https://github.com/Oliver-LL/vw_panel/blob/main/vw-panel/CHANGELOG.md" target="_blank" rel="noopener noreferrer">查看更新日志 ↗</a>
+              </div>
+            </section>
+          </details>
+        </div>
       </div>
     </aside>
 
@@ -187,7 +194,7 @@
         </div>
         <div class="topbar-right">
           <a id="topbar-task-pill" class="task-pill" href="#tasks" hidden><i class="mini-spinner" aria-hidden="true"></i><span id="topbar-task-label">后台任务执行中</span></a>
-          <button id="theme-quick-toggle" class="secondary compact desktop-only theme-switch-btn" type="button" aria-label="切换外观材质" title="在 Pro Dark 与阳极氧化铝材质间切换">
+          <button id="theme-quick-toggle" class="secondary compact desktop-only theme-switch-btn" type="button" aria-label="切换外观材质" title="在 Pro Dark、iCloud 浅色与阳极氧化铝材质间切换">
             <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 8l6-3M12 13l8-4M12 18l6-3"/></svg>
             <span class="theme-switch-prefix">材质</span>
             <span id="theme-quick-label">钛金属玻璃</span>
@@ -1573,6 +1580,23 @@
                 <span class="theme-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg></span>
               </button>
 
+              <button type="button" class="theme-option" role="radio" aria-checked="false" data-theme-choice="icloud-light">
+                <span class="theme-preview preview-icloud-light" aria-hidden="true">
+                  <i class="tp-glow"></i>
+                  <span class="tp-sidebar"><i></i><i></i><i></i></span>
+                  <span class="tp-main">
+                    <span class="tp-bar"><i class="tp-pill"></i></span>
+                    <span class="tp-hero"><i class="tp-orb"></i><span class="tp-lines"><i></i><i></i></span></span>
+                    <span class="tp-row"><i></i><i></i><i></i></span>
+                  </span>
+                </span>
+                <span class="theme-meta">
+                  <strong>iCloud · 冰川浅色玻璃</strong>
+                  <small>通透晨雾白底 + 柔和天蓝弥散光 + 白色高光毛玻璃</small>
+                </span>
+                <span class="theme-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg></span>
+              </button>
+
               <button type="button" class="theme-option" role="radio" aria-checked="false" data-theme-choice="titanium">
                 <span class="theme-preview preview-titanium" aria-hidden="true">
                   <i class="tp-glow"></i>
@@ -1670,8 +1694,8 @@
         </section>
 
         <footer>
-          <span>Vaultwarden 管理中心</span>
-          <span>为你的私人密码库而造 · v0.8.1</span>
+          <span>VW PANEL · Vaultwarden 管理中心</span>
+          <span>为你的私人密码库而造 · v0.8.2</span>
         </footer>
       </main>
     </div>
